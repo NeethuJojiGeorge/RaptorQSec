@@ -1,0 +1,341 @@
+//! End-to-end tests: a real server and client over loopback QUIC and UDP.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use transport::tls::{Pki, generate_pki};
+use transport::{
+    Client, ClientConfig, FetchOptions, ObjectId, ObjectStore, Output, RateConfig, Server,
+    ServerConfig, ShutdownHandle, Verification,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+struct TestServer {
+    addr: SocketAddr,
+    pki: Pki,
+    shutdown: ShutdownHandle,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+    }
+}
+
+async fn start_server(
+    store: ObjectStore,
+    configure: impl FnOnce(&mut ServerConfig, &Pki),
+) -> TestServer {
+    let pki = generate_pki(&["localhost".into(), "127.0.0.1".into()], "test-client").unwrap();
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        pki.server_chain().unwrap(),
+        pki.server_key().unwrap(),
+    );
+    config.set_rate(RateConfig::fixed(400_000_000));
+    configure(&mut config, &pki);
+    let server = Server::bind(config, Arc::new(store)).await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(server.run());
+    TestServer {
+        addr,
+        pki,
+        shutdown,
+    }
+}
+
+fn client_config(server: &TestServer) -> ClientConfig {
+    let mut config = ClientConfig::new(
+        server.addr,
+        "localhost",
+        vec![server.pki.ca_cert().unwrap()],
+    );
+    config.identity = Some((
+        server.pki.client_chain().unwrap(),
+        server.pki.client_key().unwrap(),
+    ));
+    config
+}
+
+fn test_data(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+async fn fetch(client: &Client, object: &ObjectId, output: Output) -> transport::FetchReport {
+    tokio::time::timeout(
+        TIMEOUT,
+        client.fetch(object, output, &FetchOptions::default()),
+    )
+    .await
+    .expect("fetch timed out")
+    .expect("fetch failed")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_object_without_loss() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
+    let client = Client::connect(client_config(&server)).await.unwrap();
+    let object = ObjectId::Random {
+        seed: 7,
+        size: 3 << 20,
+    };
+    let report = fetch(&client, &object, Output::Discard).await;
+    assert_eq!(report.size, 3 << 20);
+    assert_eq!(report.verification, Verification::RandomStream);
+    assert!(report.blocks >= 2);
+    let sent = report.packets_sent.expect("server reports packets sent");
+    assert!(sent >= report.source_symbols);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_object_with_heavy_loss() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
+    let mut config = client_config(&server);
+    config.simulated_loss = 0.25;
+    let client = Client::connect(config).await.unwrap();
+    let object = ObjectId::Random {
+        seed: 99,
+        size: 2_000_000,
+    };
+    let report = fetch(&client, &object, Output::Memory).await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    let data = report.data.unwrap();
+    let mut expected = vec![0u8; data.len()];
+    transport::object::RandomObject::new(99, 2_000_000).generate(0, &mut expected);
+    assert_eq!(data, expected);
+    // With 25% loss the server must have sent noticeably more than K symbols.
+    assert!(report.packets_sent.unwrap() as f64 > report.source_symbols as f64 * 1.2);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_object_by_name_and_digest() {
+    let store = ObjectStore::new(None).unwrap();
+    let data = test_data(1_234_567, 1);
+    let digest = store.insert_memory("docs/report.bin", data.clone());
+    let server = start_server(store, |_, _| {}).await;
+    let client = Client::connect(client_config(&server)).await.unwrap();
+
+    let by_name = fetch(
+        &client,
+        &ObjectId::Name("docs/report.bin".into()),
+        Output::Memory,
+    )
+    .await;
+    assert_eq!(by_name.verification, Verification::Sha256);
+    assert_eq!(by_name.data.as_deref(), Some(&data[..]));
+
+    let by_digest = fetch(&client, &ObjectId::Sha256(digest), Output::Memory).await;
+    assert_eq!(by_digest.data.as_deref(), Some(&data[..]));
+
+    let missing = client
+        .fetch(
+            &ObjectId::Name("nope".into()),
+            Output::Memory,
+            &FetchOptions::default(),
+        )
+        .await;
+    assert!(missing.unwrap_err().to_string().contains("rejected"));
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_object_to_file_with_small_blocks() {
+    let root = tempfile::tempdir().unwrap();
+    let data = test_data(700_001, 2);
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub").join("file.bin"), &data).unwrap();
+    let store = ObjectStore::new(Some(root.path())).unwrap();
+    store.index_files().unwrap();
+    let server = start_server(store, |_, _| {}).await;
+    let mut config = client_config(&server);
+    config.simulated_loss = 0.05;
+    let client = Client::connect(config).await.unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("copy.bin");
+    let options = FetchOptions {
+        block_symbols: Some(64),
+        ..FetchOptions::default()
+    };
+    let report = tokio::time::timeout(
+        TIMEOUT,
+        client.fetch(
+            &ObjectId::Name("sub/file.bin".into()),
+            Output::File(path.clone()),
+            &options,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(report.blocks > 7);
+    assert_eq!(report.verification, Verification::Sha256);
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+
+    let digest: [u8; 32] = Sha256::digest(&data).into();
+    let report = fetch(&client, &ObjectId::Sha256(digest), Output::Memory).await;
+    assert_eq!(report.data.unwrap(), data);
+
+    let traversal = client
+        .fetch(
+            &ObjectId::Name("../secret".into()),
+            Output::Memory,
+            &FetchOptions::default(),
+        )
+        .await;
+    assert!(traversal.is_err());
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tiny_and_empty_objects() {
+    let store = ObjectStore::new(None).unwrap();
+    store.insert_memory("empty", Vec::new());
+    store.insert_memory("one", vec![42]);
+    let server = start_server(store, |_, _| {}).await;
+    let client = Client::connect(client_config(&server)).await.unwrap();
+    let empty = fetch(&client, &ObjectId::Name("empty".into()), Output::Memory).await;
+    assert_eq!(empty.data.unwrap(), Vec::<u8>::new());
+    let one = fetch(&client, &ObjectId::Name("one".into()), Output::Memory).await;
+    assert_eq!(one.data.unwrap(), vec![42]);
+    let random = fetch(
+        &client,
+        &ObjectId::Random { seed: 1, size: 5 },
+        Output::Memory,
+    )
+    .await;
+    assert_eq!(random.data.unwrap().len(), 5);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_fetches_share_a_session() {
+    let store = ObjectStore::new(None).unwrap();
+    let data = test_data(900_000, 3);
+    store.insert_memory("a", data.clone());
+    let server = start_server(store, |_, _| {}).await;
+    let client = Client::connect(client_config(&server)).await.unwrap();
+    let name = ObjectId::Name("a".into());
+    let random = ObjectId::Random {
+        seed: 5,
+        size: 1_500_000,
+    };
+    let (a, b) = tokio::join!(
+        fetch(&client, &name, Output::Memory),
+        fetch(&client, &random, Output::Discard)
+    );
+    assert_eq!(a.data.unwrap(), data);
+    assert_eq!(b.verification, Verification::RandomStream);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mutual_tls_is_enforced() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, pki| {
+        config.client_ca = Some(vec![pki.ca_cert().unwrap()]);
+    })
+    .await;
+    let mut anonymous = client_config(&server);
+    anonymous.identity = None;
+    assert!(Client::connect(anonymous).await.is_err());
+
+    // A certificate from a different CA is rejected too.
+    let other = generate_pki(&["localhost".into()], "intruder").unwrap();
+    let mut foreign = client_config(&server);
+    foreign.identity = Some((other.client_chain().unwrap(), other.client_key().unwrap()));
+    assert!(Client::connect(foreign).await.is_err());
+
+    let client = Client::connect(client_config(&server)).await.unwrap();
+    let report = fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 3,
+            size: 100_000,
+        },
+        Output::Discard,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_certificate_must_be_trusted() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
+    let other = generate_pki(&["localhost".into()], "client").unwrap();
+    let mut config = client_config(&server);
+    config.roots = vec![other.ca_cert().unwrap()];
+    assert!(Client::connect(config).await.is_err());
+
+    let mut wrong_name = client_config(&server);
+    wrong_name.server_name = "example.com".into();
+    assert!(Client::connect(wrong_name).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_authentication() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.auth_tokens = vec!["s3cret".into()];
+    })
+    .await;
+    let mut wrong = client_config(&server);
+    wrong.auth_token = Some("guess".into());
+    let error = Client::connect(wrong)
+        .await
+        .err()
+        .expect("wrong token must fail");
+    assert!(format!("{error:#}").contains("authentication failed"));
+
+    let mut right = client_config(&server);
+    right.auth_token = Some("s3cret".into());
+    let client = Client::connect(right).await.unwrap();
+    fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 4,
+            size: 10_000,
+        },
+        Output::Discard,
+    )
+    .await;
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_rate_and_aes128() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.set_rate(RateConfig::default());
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.aead = vec![transport::AeadAlgorithm::Aes128Gcm];
+    config.simulated_loss = 0.1;
+    let client = Client::connect(config).await.unwrap();
+    assert_eq!(client.aead(), transport::AeadAlgorithm::Aes128Gcm);
+    let report = fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 11,
+            size: 4 << 20,
+        },
+        Output::Discard,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    client.close().await;
+}

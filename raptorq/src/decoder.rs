@@ -176,6 +176,16 @@ impl SourceBlockDecoder {
         self.sparse_threshold = value;
     }
 
+    /// Number of source symbols (K) in this block.
+    pub fn source_symbol_count(&self) -> u32 {
+        self.source_block_symbols
+    }
+
+    /// Number of distinct encoding symbols (source and repair) received so far.
+    pub fn received_symbol_count(&self) -> u32 {
+        self.received_esi.len() as u32
+    }
+
     fn unpack_sub_blocks(&self, result: &mut [u8], symbol: &[u8], symbol_index: usize) {
         let (tl, ts, nl, ns) = partition(
             (self.symbol_size / self.symbol_alignment as u16) as u32,

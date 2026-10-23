@@ -14,3 +14,14 @@ edition = "2024"
 
 [workspace.dependencies]
 raptorq = { path = "raptorq" }
+
+# Coding and cryptography are unusably slow without optimizations, even in tests.
+[profile.dev.package.raptorq]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

@@ -241,12 +241,37 @@ fn get_or_generate_source_block_encoding_plan(symbol_count: u16) -> Arc<SourceBl
     guard.plans.insert(symbol_count, Arc::clone(&generated));
     generated
 }
+/// Per-block code constants needed to generate encoding symbols, computed once per block so
+/// that per-symbol generation does not repeatedly scan the systematic index tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde_support", derive(Serialize, Deserialize))]
+struct SymbolParameters {
+    extended_source_symbols: u32,
+    lt_symbols: u32,
+    pi_symbols: u32,
+    sys_index: u32,
+    p1: u32,
+}
+
+impl SymbolParameters {
+    fn new(source_symbols: u32) -> SymbolParameters {
+        SymbolParameters {
+            extended_source_symbols: extended_source_block_symbols(source_symbols),
+            lt_symbols: num_lt_symbols(source_symbols),
+            pi_symbols: num_pi_symbols(source_symbols),
+            sys_index: systematic_index(source_symbols),
+            p1: calculate_p1(source_symbols),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde_support", derive(Serialize, Deserialize))]
 pub struct SourceBlockEncoder {
     source_block_id: u8,
     source_symbols: Vec<Symbol>,
     intermediate_symbols: SymbolSlab,
+    params: SymbolParameters,
 }
 
 impl SourceBlockEncoder {
@@ -300,10 +325,12 @@ impl SourceBlockEncoder {
                 config.symbol_size() as usize,
                 &plan.operations,
             );
+            let params = SymbolParameters::new(source_symbols.len() as u32);
             return SourceBlockEncoder {
                 source_block_id,
                 source_symbols,
                 intermediate_symbols,
+                params,
             };
         }
 
@@ -314,11 +341,13 @@ impl SourceBlockEncoder {
                 config.symbol_size() as usize,
                 SPARSE_MATRIX_THRESHOLD,
             );
+            let params = SymbolParameters::new(source_symbols.len() as u32);
 
             return SourceBlockEncoder {
                 source_block_id,
                 source_symbols,
                 intermediate_symbols: intermediate_symbols.unwrap(),
+                params,
             };
         }
     }
@@ -338,12 +367,56 @@ impl SourceBlockEncoder {
             config.symbol_size() as usize,
             &plan.operations,
         );
+        let params = SymbolParameters::new(source_symbols.len() as u32);
 
         SourceBlockEncoder {
             source_block_id,
             source_symbols,
             intermediate_symbols,
+            params,
         }
+    }
+
+    /// Number of source symbols (K) in this block.
+    pub fn source_symbol_count(&self) -> u32 {
+        self.source_symbols.len() as u32
+    }
+
+    /// Size in bytes of every encoding symbol produced by this encoder.
+    pub fn symbol_size(&self) -> usize {
+        self.intermediate_symbols.symbol_size()
+    }
+
+    /// Writes the encoding symbol with the given encoding symbol ID (ESI) into `dest` without
+    /// allocating.
+    ///
+    /// ESIs below [`source_symbol_count`](Self::source_symbol_count) yield the source symbols;
+    /// larger ESIs yield repair symbols identical to those produced by
+    /// [`repair_packets`](Self::repair_packets). `dest` must be exactly
+    /// [`symbol_size`](Self::symbol_size) bytes long.
+    pub fn encode_symbol_into(&self, encoding_symbol_id: u32, dest: &mut [u8]) {
+        let source_symbols = self.source_symbols.len() as u32;
+        if encoding_symbol_id < source_symbols {
+            dest.copy_from_slice(self.source_symbols[encoding_symbol_id as usize].as_bytes());
+            return;
+        }
+        let params = &self.params;
+        let internal_symbol_id =
+            encoding_symbol_id - source_symbols + params.extended_source_symbols;
+        let tuple = intermediate_tuple(
+            internal_symbol_id,
+            params.lt_symbols,
+            params.sys_index,
+            params.p1,
+        );
+        enc_into_with_params(
+            dest,
+            params.lt_symbols,
+            params.pi_symbols,
+            params.p1,
+            &self.intermediate_symbols,
+            tuple,
+        );
     }
 
     pub fn source_packets(&self) -> Vec<EncodingPacket> {
@@ -458,6 +531,19 @@ fn enc_into(
     let w = num_lt_symbols(source_block_symbols);
     let p = num_pi_symbols(source_block_symbols);
     let p1 = calculate_p1(source_block_symbols);
+    enc_into_with_params(dest, w, p, p1, intermediate_symbols, source_tuple);
+}
+
+// Same as `enc_into`, with the block constants W, P and P1 supplied by the caller.
+#[allow(clippy::many_single_char_names)]
+fn enc_into_with_params(
+    dest: &mut [u8],
+    w: u32,
+    p: u32,
+    p1: u32,
+    intermediate_symbols: &SymbolSlab,
+    source_tuple: (u32, u32, u32, u32, u32, u32),
+) {
     let (d, a, mut b, d1, a1, mut b1) = source_tuple;
 
     assert!(1 <= a && a < w);
@@ -631,6 +717,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[5, 6, 7, 8]
         );
+    }
+
+    #[test]
+    fn encode_symbol_into_matches_packets() {
+        for symbol_count in [1usize, 10, 57, 300] {
+            let symbol_size = 16;
+            let data = gen_test_data(symbol_count * symbol_size);
+            let config = ObjectTransmissionInformation::new(0, symbol_size as u16, 0, 1, 1);
+            let encoder = SourceBlockEncoder::new(0, &config, &data);
+            assert_eq!(encoder.source_symbol_count(), symbol_count as u32);
+            assert_eq!(encoder.symbol_size(), symbol_size);
+
+            let mut buf = vec![0u8; symbol_size];
+            for packet in encoder.source_packets() {
+                encoder.encode_symbol_into(packet.payload_id.encoding_symbol_id(), &mut buf);
+                assert_eq!(&buf[..], packet.data());
+            }
+            for packet in encoder.repair_packets(5, 20) {
+                encoder.encode_symbol_into(packet.payload_id.encoding_symbol_id(), &mut buf);
+                assert_eq!(&buf[..], packet.data());
+            }
+        }
     }
 
     #[cfg(not(feature = "python"))]

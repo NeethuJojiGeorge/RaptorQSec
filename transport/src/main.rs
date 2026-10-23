@@ -1,5 +1,5 @@
-use raptorq::ObjectTransmissionInformation;
+mod cli;
 
-fn main() {
-    let _ = ObjectTransmissionInformation::new(1024, 1024, 1, 0, 1);
+fn main() -> anyhow::Result<()> {
+    cli::main()
 }

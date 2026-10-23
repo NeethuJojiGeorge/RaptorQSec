@@ -1,0 +1,366 @@
+//! Sending-rate control and pacing for the data channel.
+//!
+//! Fountain codes make retransmission-based congestion control unnecessary, but the sender still
+//! needs to find a rate the path can carry. Two modes exist:
+//!
+//! * **Fixed**: pace at `max_bps`.
+//! * **Adaptive**: a delivery-rate based controller in the spirit of BBR. The receiver reports
+//!   cumulative byte/packet counters; the sender derives the delivery rate and the loss rate.
+//!   Startup doubles the rate until the delivery rate stops growing, then the controller cycles
+//!   pacing gains `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` around the windowed-maximum delivery rate.
+//!   The minimum recent loss rate is treated as non-congestive (random) loss and compensated,
+//!   so random loss does not throttle the transfer while congestive loss caps the delivery rate.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::wire::control::SessionStats;
+
+/// Rate-control configuration. Rates are in bits per second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RateConfig {
+    pub adaptive: bool,
+    pub initial_bps: u64,
+    pub min_bps: u64,
+    pub max_bps: u64,
+}
+
+impl Default for RateConfig {
+    fn default() -> Self {
+        RateConfig {
+            adaptive: true,
+            initial_bps: 50_000_000,
+            min_bps: 1_000_000,
+            max_bps: 10_000_000_000,
+        }
+    }
+}
+
+impl RateConfig {
+    /// Fixed-rate pacing at `bps`.
+    pub fn fixed(bps: u64) -> RateConfig {
+        RateConfig {
+            adaptive: false,
+            initial_bps: bps,
+            min_bps: bps,
+            max_bps: bps,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Startup,
+    ProbeBandwidth,
+}
+
+const PROBE_GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+const MIN_SAMPLE_PACKETS: u64 = 32;
+const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
+const LOSS_WINDOW: Duration = Duration::from_secs(5);
+const MAX_COMPENSATED_LOSS: f64 = 0.5;
+
+/// Delivery-rate based rate controller. See the module documentation.
+pub struct RateController {
+    config: RateConfig,
+    cap_bps: f64,
+    rate_bps: f64,
+    mode: Mode,
+    bandwidth_samples: VecDeque<(Instant, f64)>,
+    loss_samples: VecDeque<(Instant, f64)>,
+    full_bandwidth: f64,
+    full_bandwidth_rounds: u32,
+    cycle_index: usize,
+    cycle_start: Instant,
+    anchor: Option<SessionStats>,
+    loss_estimate: f64,
+}
+
+impl RateController {
+    pub fn new(config: RateConfig, now: Instant) -> RateController {
+        let rate_bps = if config.adaptive {
+            config.initial_bps.clamp(config.min_bps, config.max_bps)
+        } else {
+            config.max_bps
+        } as f64;
+        RateController {
+            config,
+            cap_bps: config.max_bps as f64,
+            rate_bps,
+            mode: Mode::Startup,
+            bandwidth_samples: VecDeque::new(),
+            loss_samples: VecDeque::new(),
+            full_bandwidth: 0.0,
+            full_bandwidth_rounds: 0,
+            cycle_index: 2,
+            cycle_start: now,
+            anchor: None,
+            loss_estimate: 0.0,
+        }
+    }
+
+    /// Current pacing rate in bits per second.
+    pub fn rate_bps(&self) -> f64 {
+        self.rate_bps.min(self.cap_bps)
+    }
+
+    /// Smoothed packet loss probability, used to size per-block symbol budgets.
+    pub fn loss_estimate(&self) -> f64 {
+        self.loss_estimate
+    }
+
+    /// Limits the rate (e.g. to a receiver-requested maximum); `None` removes the extra cap.
+    pub fn set_cap(&mut self, cap_bps: Option<u64>) {
+        let cap = cap_bps.unwrap_or(u64::MAX).min(self.config.max_bps);
+        self.cap_bps = cap.max(1) as f64;
+    }
+
+    /// Processes receiver statistics. `app_limited` is `true` if the sender ran out of data to
+    /// send since the previous call, in which case low delivery rates are not trusted.
+    pub fn on_stats(
+        &mut self,
+        now: Instant,
+        stats: &SessionStats,
+        app_limited: bool,
+        rtt: Duration,
+    ) {
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(*stats);
+            return;
+        };
+        if stats.highest_pn < anchor.highest_pn || stats.timestamp_us <= anchor.timestamp_us {
+            return;
+        }
+        let sent = stats.highest_pn - anchor.highest_pn;
+        let elapsed_us = stats.timestamp_us - anchor.timestamp_us;
+        if sent < MIN_SAMPLE_PACKETS && elapsed_us < MIN_SAMPLE_INTERVAL.as_micros() as u64 {
+            return;
+        }
+        self.anchor = Some(*stats);
+
+        let received = stats.packets.saturating_sub(anchor.packets);
+        if sent > 0 {
+            let loss = (1.0 - received as f64 / sent as f64).clamp(0.0, 1.0);
+            let weight = (sent as f64 / (sent as f64 + 1000.0)).clamp(0.05, 0.5);
+            self.loss_estimate += weight * (loss - self.loss_estimate);
+            if sent >= MIN_SAMPLE_PACKETS {
+                self.loss_samples.push_back((now, loss));
+            }
+        }
+        while let Some(&(time, _)) = self.loss_samples.front() {
+            if now.duration_since(time) > LOSS_WINDOW {
+                self.loss_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if !self.config.adaptive {
+            return;
+        }
+
+        let delivered_bps =
+            stats.bytes.saturating_sub(anchor.bytes) as f64 * 8.0 * 1e6 / elapsed_us as f64;
+        let window = (rtt * 10).max(Duration::from_millis(500));
+        while let Some(&(time, _)) = self.bandwidth_samples.front() {
+            if now.duration_since(time) > window {
+                self.bandwidth_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let previous_max = self.max_bandwidth();
+        if !app_limited || delivered_bps > previous_max {
+            self.bandwidth_samples.push_back((now, delivered_bps));
+        }
+        let bandwidth = self.max_bandwidth();
+        if bandwidth <= 0.0 {
+            return;
+        }
+        let random_loss = self
+            .loss_samples
+            .iter()
+            .map(|&(_, loss)| loss)
+            .fold(f64::INFINITY, f64::min)
+            .min(MAX_COMPENSATED_LOSS);
+        let random_loss = if random_loss.is_finite() {
+            random_loss
+        } else {
+            0.0
+        };
+        let compensated = bandwidth / (1.0 - random_loss);
+
+        match self.mode {
+            Mode::Startup => {
+                if bandwidth > self.full_bandwidth * 1.25 {
+                    self.full_bandwidth = bandwidth;
+                    self.full_bandwidth_rounds = 0;
+                } else if !app_limited {
+                    self.full_bandwidth_rounds += 1;
+                }
+                if self.full_bandwidth_rounds >= 3 {
+                    self.mode = Mode::ProbeBandwidth;
+                    self.cycle_index = 2;
+                    self.cycle_start = now;
+                    self.rate_bps = compensated;
+                } else if !app_limited {
+                    self.rate_bps = self.rate_bps.max(2.0 * compensated);
+                }
+            }
+            Mode::ProbeBandwidth => {
+                let phase = rtt.max(MIN_SAMPLE_INTERVAL * 2);
+                if now.duration_since(self.cycle_start) >= phase {
+                    self.cycle_index = (self.cycle_index + 1) % PROBE_GAINS.len();
+                    self.cycle_start = now;
+                }
+                self.rate_bps = PROBE_GAINS[self.cycle_index] * compensated;
+            }
+        }
+        self.rate_bps = self
+            .rate_bps
+            .clamp(self.config.min_bps as f64, self.config.max_bps as f64);
+    }
+
+    fn max_bandwidth(&self) -> f64 {
+        self.bandwidth_samples
+            .iter()
+            .map(|&(_, bandwidth)| bandwidth)
+            .fold(0.0, f64::max)
+    }
+}
+
+/// Token-bucket pacer measured in bytes.
+pub struct Pacer {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Pacer {
+    pub fn new(now: Instant) -> Pacer {
+        Pacer {
+            tokens: 0.0,
+            last: now,
+        }
+    }
+
+    fn burst_bytes(rate_bps: f64) -> f64 {
+        // Allow bursts of ~2 ms of data (at least 64 KiB, enough for one GSO batch).
+        (rate_bps / 8.0 * 0.002).max(64.0 * 1024.0)
+    }
+
+    /// Adds tokens for the time elapsed since the previous refill.
+    pub fn refill(&mut self, now: Instant, rate_bps: f64) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * rate_bps / 8.0).min(Self::burst_bytes(rate_bps));
+    }
+
+    /// Consumes `bytes` tokens if available.
+    pub fn try_consume(&mut self, bytes: usize) -> bool {
+        if self.tokens >= bytes as f64 {
+            self.tokens -= bytes as f64;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Time until `bytes` tokens are available at `rate_bps`.
+    pub fn time_until(&self, bytes: usize, rate_bps: f64) -> Duration {
+        let missing = bytes as f64 - self.tokens;
+        if missing <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(missing * 8.0 / rate_bps.max(1.0))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(pn: u64, packets: u64, bytes: u64, us: u64) -> SessionStats {
+        SessionStats {
+            highest_pn: pn,
+            packets,
+            bytes,
+            timestamp_us: us,
+        }
+    }
+
+    #[test]
+    fn fixed_rate_is_constant_and_tracks_loss() {
+        let start = Instant::now();
+        let mut controller = RateController::new(RateConfig::fixed(100_000_000), start);
+        controller.on_stats(start, &stats(0, 0, 0, 0), false, Duration::from_millis(10));
+        for i in 1..=50u64 {
+            controller.on_stats(
+                start + Duration::from_millis(20 * i),
+                &stats(i * 1000, i * 900, i * 900 * 1400, i * 20_000),
+                false,
+                Duration::from_millis(10),
+            );
+        }
+        assert_eq!(controller.rate_bps(), 100_000_000.0);
+        assert!((controller.loss_estimate() - 0.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn adaptive_converges_to_bottleneck_with_random_loss() {
+        let start = Instant::now();
+        let config = RateConfig {
+            adaptive: true,
+            initial_bps: 10_000_000,
+            min_bps: 1_000_000,
+            max_bps: 10_000_000_000,
+        };
+        let mut controller = RateController::new(config, start);
+        let bottleneck_bps = 400_000_000.0;
+        let random_loss = 0.05;
+        let packet_bytes = 1400.0;
+        let interval = Duration::from_millis(20);
+        let (mut pn, mut packets, mut bytes, mut now_us) = (0u64, 0u64, 0u64, 0u64);
+        let mut now = start;
+        controller.on_stats(now, &stats(0, 0, 0, 0), false, interval);
+        for _ in 0..500 {
+            let send_bps = controller.rate_bps();
+            let sent = (send_bps * interval.as_secs_f64() / 8.0 / packet_bytes) as u64;
+            let delivered_bps = send_bps.min(bottleneck_bps) * (1.0 - random_loss);
+            let delivered = (delivered_bps * interval.as_secs_f64() / 8.0 / packet_bytes) as u64;
+            pn += sent;
+            packets += delivered;
+            bytes += delivered * packet_bytes as u64;
+            now += interval;
+            now_us += interval.as_micros() as u64;
+            controller.on_stats(now, &stats(pn, packets, bytes, now_us), false, interval);
+        }
+        let rate = controller.rate_bps();
+        assert!(
+            rate > bottleneck_bps * 0.7 && rate < bottleneck_bps * 1.4,
+            "rate {rate} not near bottleneck"
+        );
+    }
+
+    #[test]
+    fn pacer_limits_bursts() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start);
+        pacer.refill(start + Duration::from_secs(10), 8_000_000.0);
+        let mut sent = 0;
+        while pacer.try_consume(1000) {
+            sent += 1000;
+        }
+        assert!(sent <= 64 * 1024 + 1000);
+        assert!(pacer.time_until(1000, 8_000_000.0) <= Duration::from_millis(1));
+    }
+
+    #[test]
+    fn cap_limits_rate() {
+        let mut controller = RateController::new(RateConfig::fixed(1_000_000_000), Instant::now());
+        controller.set_cap(Some(10_000_000));
+        assert_eq!(controller.rate_bps(), 10_000_000.0);
+        controller.set_cap(None);
+        assert_eq!(controller.rate_bps(), 1_000_000_000.0);
+    }
+}
