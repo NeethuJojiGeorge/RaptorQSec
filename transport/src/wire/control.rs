@@ -21,9 +21,15 @@ use crate::object::ObjectId;
 /// QUIC/TLS application protocol name.
 pub const ALPN: &[u8] = b"rqt/1";
 /// Control protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Upper bound on the encoded size of a single control message.
 pub const MAX_MESSAGE_LEN: usize = 1 << 20;
+/// Default number of data packets of not yet registered transfers a client buffers (and
+/// advertises in `ClientHello::early_packets`). Data may overtake a delayed `Accept`; a sender
+/// sends at most the advertised number of packets of a transfer before it receives the
+/// receiver's first `Feedback` for it. Sized to cover more than one round trip at Gbit/s
+/// rates, so the limit does not stall normal transfers.
+pub const DEFAULT_EARLY_PACKETS: u32 = 65536;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ClientHello {
@@ -34,6 +40,9 @@ pub struct ClientHello {
     pub aead: Vec<AeadAlgorithm>,
     /// Largest UDP payload the client wants to receive.
     pub max_udp_payload: u16,
+    /// Data packets of an unregistered transfer the client buffers; the server sends at most
+    /// this many packets of a transfer before the client's first feedback for it.
+    pub early_packets: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -60,6 +69,15 @@ pub struct SessionStats {
     pub bytes: u64,
     /// Receiver timestamp (microseconds since the receiver started).
     pub timestamp_us: u64,
+    /// Largest reordering distance (`highest_pn - pn` of a late packet) observed since the
+    /// previous `Stats` message, in packets.
+    pub reorder_distance: u64,
+    /// A packet number far enough below `highest_pn` that reordering no longer changes which
+    /// packets up to it arrive (non-decreasing).
+    pub settled_pn: u64,
+    /// Authenticated packets received with packet numbers up to `settled_pn`; loss measured
+    /// with these counters has no reordering artifacts.
+    pub settled_packets: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -115,8 +133,14 @@ pub struct BlockProgress {
 /// current state, so lost or reordered feedback is harmless.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct TransferFeedback {
+    /// Increases with every snapshot of a transfer; the sender ignores snapshots that are not
+    /// newer than one it already processed (datagrams may be reordered).
+    pub sequence: u64,
     /// Highest authenticated packet number when this snapshot was taken.
     pub highest_pn: u64,
+    /// Recent reordering distance (decaying maximum of `highest_pn - pn` over late packets):
+    /// packets up to this far below `highest_pn` may still be in flight.
+    pub reorder_distance: u64,
     /// All blocks below this index are decoded.
     pub completed_prefix: u32,
     /// Decoded blocks at or above `completed_prefix`.
@@ -149,6 +173,41 @@ pub enum TransferServerMsg {
     Error {
         message: String,
     },
+}
+
+/// Client-to-server snapshots sent as unreliable QUIC datagrams (RFC 9221), one per datagram,
+/// without length prefix. Both are idempotent: a lost datagram is superseded by the next one,
+/// and ordered streams would let one lost packet delay all later snapshots (head-of-line
+/// blocking). Messages too large for a datagram are sent on their stream instead.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum ControlDatagram {
+    Stats(SessionStats),
+    Feedback {
+        transfer_id: u32,
+        feedback: TransferFeedback,
+    },
+}
+
+impl ControlDatagram {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        postcard::to_allocvec(self).context("encoding control datagram")
+    }
+
+    pub fn decode(datagram: &[u8]) -> Result<ControlDatagram> {
+        postcard::from_bytes(datagram).context("decoding control datagram")
+    }
+}
+
+/// Sends `message` as a QUIC datagram if it fits; returns `false` if the caller must use the
+/// stream instead (too large, or datagrams not supported by the peer).
+pub fn try_send_datagram(connection: &quinn::Connection, message: &ControlDatagram) -> bool {
+    let Ok(encoded) = message.encode() else {
+        return false;
+    };
+    match connection.max_datagram_size() {
+        Some(max) if encoded.len() <= max => connection.send_datagram(encoded.into()).is_ok(),
+        _ => false,
+    }
 }
 
 pub fn encode_message<T: Serialize>(message: &T) -> Result<Vec<u8>> {
@@ -211,6 +270,7 @@ mod tests {
             auth_token: Some("secret".into()),
             aead: AeadAlgorithm::ALL.to_vec(),
             max_udp_payload: 1400,
+            early_packets: DEFAULT_EARLY_PACKETS,
         }));
         roundtrip(SessionServerMsg::DataPathReady {
             client_addr: "127.0.0.1:5000".parse().unwrap(),
@@ -223,8 +283,30 @@ mod tests {
             max_rate_bps: Some(1_000_000_000),
             block_symbols: None,
         }));
+        let datagram = ControlDatagram::Feedback {
+            transfer_id: 9,
+            feedback: TransferFeedback {
+                sequence: 77,
+                highest_pn: 5,
+                reorder_distance: 2,
+                completed_prefix: 1,
+                completed: vec![3],
+                progress: vec![BlockProgress {
+                    block: 2,
+                    received: 10,
+                    need: 4,
+                }],
+            },
+        };
+        assert_eq!(
+            ControlDatagram::decode(&datagram.encode().unwrap()).unwrap(),
+            datagram
+        );
+        assert!(ControlDatagram::decode(&[0xff, 0xff]).is_err());
         roundtrip(TransferClientMsg::Feedback(TransferFeedback {
+            sequence: 1,
             highest_pn: 123_456_789,
+            reorder_distance: 300,
             completed_prefix: 17,
             completed: vec![19, 25],
             progress: vec![BlockProgress {

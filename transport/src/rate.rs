@@ -57,7 +57,12 @@ enum Mode {
 const PROBE_GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 const MIN_SAMPLE_PACKETS: u64 = 32;
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
+/// Minimum length of the intervals used to find the non-congestive loss floor; longer than
+/// one sample so that reordering (packets counted as missing, then late) averages out.
+const MIN_LOSS_INTERVAL: Duration = Duration::from_millis(100);
 const LOSS_WINDOW: Duration = Duration::from_secs(5);
+/// Time constant of the loss estimate used to size symbol budgets.
+const LOSS_TIME_CONSTANT: Duration = Duration::from_millis(500);
 const MAX_COMPENSATED_LOSS: f64 = 0.5;
 
 /// Delivery-rate based rate controller. See the module documentation.
@@ -68,12 +73,17 @@ pub struct RateController {
     mode: Mode,
     bandwidth_samples: VecDeque<(Instant, f64)>,
     loss_samples: VecDeque<(Instant, f64)>,
+    loss_interval_start: Instant,
+    loss_interval_sent: u64,
+    loss_interval_received: u64,
     full_bandwidth: f64,
     full_bandwidth_rounds: u32,
+    round_start: Instant,
     cycle_index: usize,
     cycle_start: Instant,
     anchor: Option<SessionStats>,
     loss_estimate: f64,
+    loss_estimate_samples: u32,
 }
 
 impl RateController {
@@ -90,12 +100,17 @@ impl RateController {
             mode: Mode::Startup,
             bandwidth_samples: VecDeque::new(),
             loss_samples: VecDeque::new(),
+            loss_interval_start: now,
+            loss_interval_sent: 0,
+            loss_interval_received: 0,
             full_bandwidth: 0.0,
             full_bandwidth_rounds: 0,
+            round_start: now,
             cycle_index: 2,
             cycle_start: now,
             anchor: None,
             loss_estimate: 0.0,
+            loss_estimate_samples: 0,
         }
     }
 
@@ -106,7 +121,7 @@ impl RateController {
 
     /// Smoothed packet loss probability, used to size per-block symbol budgets.
     pub fn loss_estimate(&self) -> f64 {
-        self.loss_estimate
+        self.loss_estimate.clamp(0.0, 1.0)
     }
 
     /// Limits the rate (e.g. to a receiver-requested maximum); `None` removes the extra cap.
@@ -138,14 +153,34 @@ impl RateController {
         }
         self.anchor = Some(*stats);
 
-        let received = stats.packets.saturating_sub(anchor.packets);
-        if sent > 0 {
-            let loss = (1.0 - received as f64 / sent as f64).clamp(0.0, 1.0);
-            let weight = (sent as f64 / (sent as f64 + 1000.0)).clamp(0.05, 0.5);
+        // Loss is measured on the receiver's settled counters: packets overtaken by reordering
+        // would otherwise look lost until they arrive.
+        let settled_sent = stats.settled_pn.saturating_sub(anchor.settled_pn);
+        let settled_received = stats.settled_packets.saturating_sub(anchor.settled_packets);
+        if settled_sent > 0 {
+            // Not clamped: late packets beyond the settling lag can still make a sample
+            // negative, and clamping would bias the estimate upwards.
+            let loss = 1.0 - settled_received as f64 / settled_sent as f64;
+            // Time-based moving average (time constant LOSS_TIME_CONSTANT) so single samples
+            // carry little weight; the first samples are averaged arithmetically so the
+            // estimate is usable right away.
+            self.loss_estimate_samples += 1;
+            let elapsed = elapsed_us as f64 / 1e6;
+            let weight = (1.0 - (-elapsed / LOSS_TIME_CONSTANT.as_secs_f64()).exp())
+                .max(1.0 / f64::from(self.loss_estimate_samples));
             self.loss_estimate += weight * (loss - self.loss_estimate);
-            if sent >= MIN_SAMPLE_PACKETS {
-                self.loss_samples.push_back((now, loss));
-            }
+            self.loss_estimate = self.loss_estimate.clamp(-1.0, 1.0);
+        }
+        self.loss_interval_sent += settled_sent;
+        self.loss_interval_received += settled_received;
+        if now.duration_since(self.loss_interval_start) >= rtt.max(MIN_LOSS_INTERVAL)
+            && self.loss_interval_sent >= MIN_SAMPLE_PACKETS
+        {
+            let loss = 1.0 - self.loss_interval_received as f64 / self.loss_interval_sent as f64;
+            self.loss_samples.push_back((now, loss.clamp(0.0, 1.0)));
+            self.loss_interval_start = now;
+            self.loss_interval_sent = 0;
+            self.loss_interval_received = 0;
         }
         while let Some(&(time, _)) = self.loss_samples.front() {
             if now.duration_since(time) > LOSS_WINDOW {
@@ -192,19 +227,25 @@ impl RateController {
 
         match self.mode {
             Mode::Startup => {
-                if bandwidth > self.full_bandwidth * 1.25 {
-                    self.full_bandwidth = bandwidth;
-                    self.full_bandwidth_rounds = 0;
-                } else if !app_limited {
-                    self.full_bandwidth_rounds += 1;
-                }
-                if self.full_bandwidth_rounds >= 3 {
-                    self.mode = Mode::ProbeBandwidth;
-                    self.cycle_index = 2;
-                    self.cycle_start = now;
-                    self.rate_bps = compensated;
-                } else if !app_limited {
+                if !app_limited {
                     self.rate_bps = self.rate_bps.max(2.0 * compensated);
+                }
+                // A rate increase shows up in delivery samples one round trip later, so growth
+                // is judged once per round trip (as in BBR), not once per sample.
+                if now.duration_since(self.round_start) >= rtt.max(MIN_SAMPLE_INTERVAL) {
+                    self.round_start = now;
+                    if bandwidth > self.full_bandwidth * 1.25 {
+                        self.full_bandwidth = bandwidth;
+                        self.full_bandwidth_rounds = 0;
+                    } else if !app_limited {
+                        self.full_bandwidth_rounds += 1;
+                    }
+                    if self.full_bandwidth_rounds >= 3 {
+                        self.mode = Mode::ProbeBandwidth;
+                        self.cycle_index = 2;
+                        self.cycle_start = now;
+                        self.rate_bps = compensated;
+                    }
                 }
             }
             Mode::ProbeBandwidth => {
@@ -286,7 +327,74 @@ mod tests {
             packets,
             bytes,
             timestamp_us: us,
+            reorder_distance: 0,
+            settled_pn: pn,
+            settled_packets: packets,
         }
+    }
+
+    #[test]
+    fn reordering_does_not_bias_loss_estimate() {
+        let start = Instant::now();
+        let mut controller = RateController::new(RateConfig::fixed(100_000_000), start);
+        controller.on_stats(start, &stats(0, 0, 0, 0), false, Duration::from_millis(10));
+        // No loss, but late packets make consecutive samples alternate between "10% missing"
+        // and "10% more received than sent".
+        let (mut pn, mut packets) = (0u64, 0u64);
+        for i in 1..=200u64 {
+            pn += 1000;
+            packets += if i % 2 == 1 { 900 } else { 1100 };
+            controller.on_stats(
+                start + Duration::from_millis(20 * i),
+                &stats(pn, packets, packets * 1400, i * 20_000),
+                false,
+                Duration::from_millis(10),
+            );
+        }
+        assert!(
+            controller.loss_estimate() < 0.03,
+            "loss estimate {}",
+            controller.loss_estimate()
+        );
+    }
+
+    #[test]
+    fn startup_reaches_bottleneck_on_long_rtt_paths() {
+        let start = Instant::now();
+        let config = RateConfig {
+            adaptive: true,
+            initial_bps: 10_000_000,
+            min_bps: 1_000_000,
+            max_bps: 10_000_000_000,
+        };
+        let mut controller = RateController::new(config, start);
+        let bottleneck_bps = 1_000_000_000.0;
+        let interval = Duration::from_millis(20);
+        let rtt = Duration::from_millis(100);
+        let lag = (rtt.as_millis() / interval.as_millis()) as usize;
+        // The sender learns about its rate one round trip later.
+        let mut history = std::collections::VecDeque::from(vec![config.initial_bps as f64; lag]);
+        let (mut pn, mut packets, mut bytes, mut now_us) = (0u64, 0u64, 0u64, 0u64);
+        let mut now = start;
+        controller.on_stats(now, &stats(0, 0, 0, 0), false, rtt);
+        for _ in 0..120 {
+            history.push_back(controller.rate_bps());
+            let sent_bps = history.pop_front().unwrap();
+            let delivered_bps = sent_bps.min(bottleneck_bps);
+            let seconds = interval.as_secs_f64();
+            pn += (sent_bps * seconds / 8.0 / 1400.0) as u64;
+            let delivered = (delivered_bps * seconds / 8.0 / 1400.0) as u64;
+            packets += delivered;
+            bytes += delivered * 1400;
+            now += interval;
+            now_us += interval.as_micros() as u64;
+            controller.on_stats(now, &stats(pn, packets, bytes, now_us), false, rtt);
+        }
+        let rate = controller.rate_bps();
+        assert!(
+            rate > bottleneck_bps * 0.7,
+            "rate {rate} still far below the bottleneck after 2.4 s"
+        );
     }
 
     #[test]

@@ -9,17 +9,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::crypto::{AeadAlgorithm, Direction, KeyRing, SessionSecrets};
+use crate::netem::{DelayLine, EmulatedPath, ImpairedSocket, Impairment, LinkStats};
 use crate::object::{ObjectId, RandomObject};
 use crate::tls;
 use crate::udp::{DEFAULT_SOCKET_BUFFER, DataSocket};
 use crate::util::AbortOnDrop;
 use crate::wire::control::{
-    ClientHello, PROTOCOL_VERSION, SessionClientMsg, SessionServerMsg, TransferClientMsg,
-    TransferRequest, TransferServerMsg, read_message, write_message,
+    ClientHello, ControlDatagram, DEFAULT_EARLY_PACKETS, PROTOCOL_VERSION, SessionClientMsg,
+    SessionServerMsg, TransferClientMsg, TransferRequest, TransferServerMsg, read_message,
+    try_send_datagram, write_message,
 };
 use crate::wire::packet::{
     CHALLENGE_LEN, DATA_OVERHEAD, DEFAULT_UDP_PAYLOAD, Header, MAX_UDP_PAYLOAD, MIN_UDP_PAYLOAD,
@@ -54,8 +57,13 @@ pub struct ClientConfig {
     pub socket_buffer: usize,
     /// How long to try establishing the data channel.
     pub bind_timeout: Duration,
-    /// Testing aid: drop this fraction of received datagrams before processing.
-    pub simulated_loss: f64,
+    /// Testing aid: emulate a network path (delay, jitter, loss, bottleneck) on every datagram
+    /// the client sends and receives, on both the control and the data channel.
+    pub impairment: Option<Impairment>,
+    /// Data packets of not yet registered transfers to buffer (advertised to the server,
+    /// which sends no more than this before the first feedback of a transfer). About 1.4 KB
+    /// each, used only while an `Accept` is delayed.
+    pub early_packets: u32,
 }
 
 impl ClientConfig {
@@ -75,7 +83,8 @@ impl ClientConfig {
             feedback_interval: Duration::from_millis(10),
             socket_buffer: DEFAULT_SOCKET_BUFFER,
             bind_timeout: Duration::from_secs(10),
-            simulated_loss: 0.0,
+            impairment: None,
+            early_packets: DEFAULT_EARLY_PACKETS,
         }
     }
 }
@@ -124,16 +133,20 @@ impl FetchReport {
     }
 }
 
-/// Builds and seals Bind packets.
+/// Builds, seals and sends Bind packets to the server's data channel.
 struct Binder {
     session_id: u64,
     keys: KeyRing,
     next_pn: u64,
     size: usize,
+    socket: Arc<DataSocket>,
+    destination: SocketAddr,
+    /// Emulated uplink, if network emulation is active.
+    uplink: Option<DelayLine<Vec<u8>>>,
 }
 
 impl Binder {
-    fn send(&mut self, socket: &DataSocket, destination: SocketAddr) -> Result<()> {
+    fn send(&mut self) -> Result<()> {
         let mut packet = vec![0u8; self.size];
         let header = Header {
             packet_type: PacketType::Bind,
@@ -142,9 +155,16 @@ impl Binder {
         };
         self.next_pn += 1;
         seal_packet(&mut self.keys, &header, &mut packet);
-        socket
-            .send(destination, &packet, packet.len())
-            .context("sending Bind")?;
+        match &self.uplink {
+            Some(uplink) => {
+                uplink.push(packet.len(), packet);
+            }
+            None => {
+                self.socket
+                    .send(self.destination, &packet, packet.len())
+                    .context("sending Bind")?;
+            }
+        }
         Ok(())
     }
 }
@@ -159,7 +179,35 @@ pub struct Client {
     rx: Arc<RxShared>,
     session_send: Arc<AsyncMutex<quinn::SendStream>>,
     rx_shutdown: Arc<Notify>,
+    path: Option<EmulatedPath>,
     _tasks: Vec<AbortOnDrop>,
+}
+
+/// Creates the client QUIC endpoint, routed through the emulated path if there is one.
+fn quic_endpoint(bind_addr: SocketAddr, path: Option<&EmulatedPath>) -> Result<quinn::Endpoint> {
+    let Some(path) = path else {
+        return quinn::Endpoint::client(bind_addr).context("binding QUIC endpoint");
+    };
+    let socket = Socket::new(
+        Domain::for_address(bind_addr),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if bind_addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket
+        .bind(&bind_addr.into())
+        .context("binding QUIC endpoint")?;
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let inner = runtime.wrap_udp_socket(socket.into())?;
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        ImpairedSocket::new(inner, path),
+        runtime,
+    )?;
+    Ok(endpoint)
 }
 
 impl Client {
@@ -170,7 +218,19 @@ impl Client {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let mut endpoint = quinn::Endpoint::client(bind_addr).context("binding QUIC endpoint")?;
+        let path = match config.impairment.as_ref() {
+            Some(impairment) if !impairment.is_transparent() => {
+                impairment.validate()?;
+                tracing::info!(
+                    downlink = %impairment.downlink,
+                    uplink = %impairment.uplink,
+                    "network emulation enabled"
+                );
+                Some(EmulatedPath::new(impairment))
+            }
+            _ => None,
+        };
+        let mut endpoint = quic_endpoint(bind_addr, path.as_ref())?;
         endpoint.set_default_client_config(tls::client_config(&config.roots, config.identity)?);
         let connection = endpoint
             .connect(config.server, &config.server_name)?
@@ -188,6 +248,7 @@ impl Client {
                 auth_token: config.auth_token,
                 aead: config.aead.clone(),
                 max_udp_payload,
+                early_packets: config.early_packets,
             }),
         )
         .await?;
@@ -232,7 +293,7 @@ impl Client {
         let rx = Arc::new(RxShared::new(
             hello.session_id,
             bind_tx,
-            config.simulated_loss,
+            config.early_packets,
         ));
         let rx_shutdown = Arc::new(Notify::new());
         spawn_rx_thread(
@@ -242,21 +303,33 @@ impl Client {
             secrets.clone(),
             usize::from(hello.max_udp_payload),
             rx_shutdown.clone(),
+            path.as_ref().map(|path| path.downlink.clone()),
         )?;
         // Stops the receive thread if connecting fails below.
         let mut shutdown_guard = NotifyOnDrop(Some(rx_shutdown.clone()));
 
         // Data-channel binding: send Binds until a BindAck challenge arrives, echo it over the
         // control channel and wait for the server to confirm the validated address.
+        let uplink = path.as_ref().map(|path| {
+            let socket = socket.clone();
+            DelayLine::spawn(path.uplink.clone(), move |packet: Vec<u8>| {
+                if let Err(error) = socket.send(server_data_addr, &packet, packet.len()) {
+                    tracing::debug!("sending Bind failed: {error}");
+                }
+            })
+        });
         let mut binder = Binder {
             session_id: hello.session_id,
             keys: KeyRing::new(secrets, Direction::ClientToServer),
             next_pn: 0,
             size: usize::from(hello.max_udp_payload),
+            socket: socket.clone(),
+            destination: server_data_addr,
+            uplink,
         };
         let deadline = Instant::now() + config.bind_timeout;
         let challenge = loop {
-            binder.send(&socket, server_data_addr)?;
+            binder.send()?;
             tokio::select! {
                 challenge = bind_acks.recv() => break challenge.context("receive thread stopped")?,
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -293,13 +366,12 @@ impl Client {
         let tasks = vec![
             AbortOnDrop(tokio::spawn(keepalive_task(
                 binder,
-                socket.clone(),
-                server_data_addr,
                 bind_acks,
                 session_send.clone(),
             ))),
             AbortOnDrop(tokio::spawn(stats_task(
                 rx.clone(),
+                connection.clone(),
                 session_send.clone(),
                 config.feedback_interval,
             ))),
@@ -316,8 +388,19 @@ impl Client {
             rx,
             session_send,
             rx_shutdown,
+            path,
             _tasks: tasks,
         })
+    }
+
+    /// Current round-trip time estimate of the control connection (includes emulated delay).
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    /// Counters of the emulated (downlink, uplink) directions, if emulation is active.
+    pub fn emulation_stats(&self) -> Option<(LinkStats, LinkStats)> {
+        self.path.as_ref().map(EmulatedPath::stats)
     }
 
     pub fn session_id(&self) -> u64 {
@@ -424,6 +507,7 @@ impl Client {
         }
         sink.finish().context("finishing output")?;
         let elapsed = start.elapsed();
+        log_block_records(accept.transfer_id, &transfer.block_records());
 
         let verification = match accept.sha256 {
             Some(expected) => {
@@ -481,6 +565,7 @@ impl Client {
         let mut interval = tokio::time::interval(self.feedback_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_feedback = Instant::now() - self.feedback_interval;
+        let mut sequence = 0u64;
         loop {
             if let Some(outcome) = transfer.outcome() {
                 return Ok(outcome);
@@ -507,8 +592,20 @@ impl Client {
                 },
             }
             let highest_pn = self.rx.highest_pn();
-            let feedback = transfer.feedback(highest_pn);
-            write_message(send, &TransferClientMsg::Feedback(feedback)).await?;
+            let mut feedback = transfer.feedback(highest_pn);
+            sequence += 1;
+            feedback.sequence = sequence;
+            feedback.reorder_distance = self.rx.reorder_recent();
+            let message = ControlDatagram::Feedback {
+                transfer_id: transfer.transfer_id,
+                feedback,
+            };
+            if !try_send_datagram(&self.connection, &message) {
+                let ControlDatagram::Feedback { feedback, .. } = message else {
+                    unreachable!("message is feedback");
+                };
+                write_message(send, &TransferClientMsg::Feedback(feedback)).await?;
+            }
             last_feedback = Instant::now();
         }
     }
@@ -551,11 +648,47 @@ impl Drop for Registration {
     }
 }
 
+/// Logs where received symbols beyond K went: symbols present when a block decoded beyond K
+/// (decode failures, symbols arriving during the decoding attempt) and symbols that arrived
+/// after the block was decoded (the sender had already sent more than needed).
+fn log_block_records(transfer_id: u32, records: &[receiver::BlockRecord]) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let mut beyond_at_decode = 0u64;
+    let mut after_decode = 0u64;
+    let mut blocks_with_late = 0u32;
+    for record in records {
+        beyond_at_decode += u64::from(
+            record
+                .received_at_decode
+                .saturating_sub(record.source_symbols),
+        );
+        let late = record.received.saturating_sub(record.received_at_decode);
+        after_decode += u64::from(late);
+        blocks_with_late += u32::from(late > 0);
+        tracing::trace!(
+            transfer_id,
+            block = record.block,
+            source_symbols = record.source_symbols,
+            received = record.received,
+            received_at_decode = record.received_at_decode,
+            "block receive record"
+        );
+    }
+    tracing::debug!(
+        transfer_id,
+        blocks = records.len(),
+        beyond_at_decode,
+        after_decode,
+        blocks_with_late,
+        "transfer receiver statistics"
+    );
+}
+
 /// Keeps NAT bindings alive and answers re-validation challenges after address changes.
 async fn keepalive_task(
     mut binder: Binder,
-    socket: Arc<DataSocket>,
-    destination: SocketAddr,
     mut bind_acks: UnboundedReceiver<[u8; CHALLENGE_LEN]>,
     session_send: Arc<AsyncMutex<quinn::SendStream>>,
 ) {
@@ -564,7 +697,7 @@ async fn keepalive_task(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(error) = binder.send(&socket, destination) {
+                if let Err(error) = binder.send() {
                     tracing::debug!("keepalive failed: {error:#}");
                 }
             }
@@ -582,6 +715,7 @@ async fn keepalive_task(
 /// Periodically reports receive statistics for loss estimation and rate control.
 async fn stats_task(
     rx: Arc<RxShared>,
+    connection: quinn::Connection,
     session_send: Arc<AsyncMutex<quinn::SendStream>>,
     period: Duration,
 ) {
@@ -589,7 +723,10 @@ async fn stats_task(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let stats = rx.stats();
+        let stats = rx.take_stats();
+        if try_send_datagram(&connection, &ControlDatagram::Stats(stats)) {
+            continue;
+        }
         let mut send = session_send.lock().await;
         if write_message(&mut send, &SessionClientMsg::Stats(stats))
             .await

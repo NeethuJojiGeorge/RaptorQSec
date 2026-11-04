@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use raptorq::{EncodingPacket, ObjectTransmissionInformation, PayloadId, SourceBlockDecoder};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -23,6 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::client::sink::BlockSink;
 use crate::crypto::{Direction, ESI_SPACE, KeyRing, SessionSecrets};
 use crate::layout::BlockLayout;
+use crate::netem::{DelayLine, Link};
 use crate::object::RandomObject;
 use crate::replay::ReplayWindow;
 use crate::udp::{DataSocket, RecvBuffers, is_transient_recv_error};
@@ -31,7 +30,9 @@ use crate::wire::packet::{
     CHALLENGE_LEN, DATA_PREFIX_LEN, DataPrefix, Header, PacketType, open_packet,
 };
 
-const MAX_EARLY_PACKETS: usize = 4096;
+/// Extra early-buffer room beyond the advertised `early_packets`, for a second transfer
+/// starting at the same time.
+const EARLY_PACKET_MARGIN: usize = 4096;
 const EARLY_PACKET_LIFETIME: Duration = Duration::from_secs(5);
 
 struct EarlyPacket {
@@ -47,30 +48,40 @@ pub struct RxShared {
     highest_pn: AtomicU64,
     packets: AtomicU64,
     bytes: AtomicU64,
+    reorder_distance: AtomicU64,
+    /// Decaying maximum of the reordering distance (decays by 2% per `Stats` interval), sent
+    /// with every feedback snapshot.
+    reorder_recent: AtomicU64,
+    /// (`settled_pn`, `settled_packets`), see [`SessionStats`].
+    settled: Mutex<(u64, u64)>,
     transfers: Mutex<HashMap<u32, Arc<TransferRx>>>,
     generation: AtomicU64,
     early: Mutex<VecDeque<EarlyPacket>>,
+    /// Capacity of `early`: the advertised `early_packets` plus a margin.
+    early_capacity: usize,
     bind_acks: UnboundedSender<[u8; CHALLENGE_LEN]>,
-    simulated_loss: f64,
 }
 
 impl RxShared {
     pub fn new(
         session_id: u64,
         bind_acks: UnboundedSender<[u8; CHALLENGE_LEN]>,
-        simulated_loss: f64,
+        early_packets: u32,
     ) -> RxShared {
         RxShared {
+            early_capacity: early_packets as usize + EARLY_PACKET_MARGIN,
             session_id,
             start: Instant::now(),
             highest_pn: AtomicU64::new(0),
             packets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            reorder_distance: AtomicU64::new(0),
+            reorder_recent: AtomicU64::new(0),
+            settled: Mutex::new((0, 0)),
             transfers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             early: Mutex::new(VecDeque::new()),
             bind_acks,
-            simulated_loss,
         }
     }
 
@@ -79,12 +90,27 @@ impl RxShared {
         self.highest_pn.load(Ordering::Acquire)
     }
 
-    pub fn stats(&self) -> SessionStats {
+    /// Recent reordering distance in packets, for feedback snapshots.
+    pub fn reorder_recent(&self) -> u64 {
+        self.reorder_recent.load(Ordering::Relaxed)
+    }
+
+    /// Statistics for the next `Stats` message. Resets the reordering maximum, so call it once
+    /// per message.
+    pub fn take_stats(&self) -> SessionStats {
+        let recent = self.reorder_recent.load(Ordering::Relaxed);
+        // A concurrent `fetch_max` may be overwritten; the next late packet restores it.
+        self.reorder_recent
+            .store(recent - recent / 50, Ordering::Relaxed);
+        let (settled_pn, settled_packets) = *self.settled.lock().unwrap();
         SessionStats {
+            settled_pn,
+            settled_packets,
             highest_pn: self.highest_pn(),
             packets: self.packets.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
             timestamp_us: self.start.elapsed().as_micros() as u64,
+            reorder_distance: self.reorder_distance.swap(0, Ordering::Relaxed),
         }
     }
 
@@ -104,6 +130,14 @@ impl RxShared {
             *early = rest;
             matching
         };
+        if let Some(oldest) = early_packets.front() {
+            tracing::debug!(
+                transfer_id = transfer.transfer_id,
+                packets = early_packets.len(),
+                oldest_age_ms = oldest.received.elapsed().as_secs_f64() * 1e3,
+                "delivering packets that arrived before the transfer was registered"
+            );
+        }
         for packet in early_packets {
             transfer.on_symbol(packet.prefix.block_id, packet.prefix.esi, &packet.symbol);
         }
@@ -132,9 +166,16 @@ impl RxShared {
         while early
             .front()
             .is_some_and(|packet| now.duration_since(packet.received) > EARLY_PACKET_LIFETIME)
-            || early.len() >= MAX_EARLY_PACKETS
+            || early.len() >= self.early_capacity
         {
-            early.pop_front();
+            if let Some(dropped) = early.pop_front()
+                && now.duration_since(dropped.received) <= EARLY_PACKET_LIFETIME
+            {
+                tracing::debug!(
+                    transfer_id = dropped.prefix.transfer_id,
+                    "early packet buffer full, dropping"
+                );
+            }
         }
         early.push_back(EarlyPacket {
             received: now,
@@ -151,15 +192,13 @@ struct RxLoop {
     replay: ReplayWindow,
     cache: HashMap<u32, Arc<TransferRx>>,
     cache_generation: u64,
-    rng: StdRng,
+    settled_pn: u64,
+    since_settle: u32,
 }
 
 impl RxLoop {
     fn handle(&mut self, datagram: &mut [u8]) {
         let shared = &self.shared;
-        if shared.simulated_loss > 0.0 && self.rng.random::<f64>() < shared.simulated_loss {
-            return;
-        }
         let Some(header) = Header::decode(datagram) else {
             return;
         };
@@ -170,6 +209,24 @@ impl RxLoop {
         let Some(plaintext) = open_packet(&mut self.keys, &header, datagram) else {
             return;
         };
+        if let Some(highest) = self.replay.highest()
+            && header.packet_number < highest
+        {
+            let distance = highest - header.packet_number;
+            if distance > LARGE_REORDER_LOG {
+                tracing::debug!(
+                    pn = header.packet_number,
+                    highest,
+                    distance,
+                    packet_type = ?header.packet_type,
+                    "large reordering"
+                );
+            }
+            shared
+                .reorder_distance
+                .fetch_max(distance, Ordering::Relaxed);
+            shared.reorder_recent.fetch_max(distance, Ordering::Relaxed);
+        }
         self.replay.accept(header.packet_number);
 
         match header.packet_type {
@@ -203,10 +260,43 @@ impl RxLoop {
         shared
             .highest_pn
             .fetch_max(header.packet_number, Ordering::Release);
+        self.since_settle += 1;
+        if self.since_settle >= SETTLE_EVERY {
+            self.since_settle = 0;
+            self.update_settled();
+        }
+    }
+
+    /// Recomputes the settled counters: packets up to `settled_pn` are behind the reordering
+    /// depth (with margin), so their arrival is final and loss can be measured exactly.
+    fn update_settled(&mut self) {
+        let shared = &self.shared;
+        let Some(highest) = self.replay.highest() else {
+            return;
+        };
+        let reorder = shared.reorder_recent.load(Ordering::Relaxed);
+        let lag = (reorder + reorder / 4 + SETTLE_MIN_LAG).min(ReplayWindow::window() / 2);
+        let settled_pn = highest.saturating_sub(lag).max(self.settled_pn);
+        if highest - settled_pn >= ReplayWindow::window() {
+            return;
+        }
+        self.settled_pn = settled_pn;
+        let above = self.replay.count_from(settled_pn + 1);
+        let total = shared.packets.load(Ordering::Relaxed);
+        *shared.settled.lock().unwrap() = (settled_pn, total.saturating_sub(above));
     }
 }
 
-/// Starts the receive thread; it stops when `shutdown` is notified.
+/// Reordering distances above this are logged at debug level (diagnostics).
+const LARGE_REORDER_LOG: u64 = 10_000;
+
+/// Settled counters are recomputed every this many packets.
+const SETTLE_EVERY: u32 = 512;
+/// Minimum lag of `settled_pn` behind `highest_pn`, in packets.
+const SETTLE_MIN_LAG: u64 = 64;
+
+/// Starts the receive thread; it stops when `shutdown` is notified. With a `downlink`, every
+/// received datagram passes through that emulated link before it is processed.
 pub fn spawn_rx_thread(
     runtime: tokio::runtime::Runtime,
     socket: Arc<DataSocket>,
@@ -214,6 +304,7 @@ pub fn spawn_rx_thread(
     secrets: Arc<SessionSecrets>,
     max_datagram: usize,
     shutdown: Arc<Notify>,
+    downlink: Option<Arc<Mutex<Link>>>,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rqt-client-rx".into())
@@ -226,22 +317,86 @@ pub fn spawn_rx_thread(
                     replay: ReplayWindow::new(),
                     cache: HashMap::new(),
                     cache_generation: u64::MAX,
-                    rng: StdRng::from_os_rng(),
+                    settled_pn: 0,
+                    since_settle: 0,
                 };
-                loop {
-                    let result = tokio::select! {
-                        result = buffers.recv_with(&socket, |_, datagram| state.handle(datagram)) => result,
-                        _ = shutdown.notified() => break,
-                    };
-                    if let Err(error) = result
-                        && !is_transient_recv_error(&error)
-                    {
-                        tracing::warn!("data channel receive failed: {error}");
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                match downlink {
+                    None => {
+                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
+                            state.handle(datagram)
+                        })
+                        .await
+                    }
+                    Some(link) => {
+                        // The emulator timestamps datagrams when they enter the link, so this
+                        // thread only reads the socket and admits datagrams; decryption and
+                        // decoding run on a separate delivery thread. Otherwise a slow
+                        // delivery path left datagrams waiting in the socket buffer, and the
+                        // emulator admitted whole backlogs at once and reordered them across
+                        // their entire span with the configured jitter.
+                        let Some(line) = spawn_delivery_thread(link, state) else {
+                            tracing::error!("cannot start the emulated delivery thread");
+                            return;
+                        };
+                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
+                            line.push(datagram.len(), datagram.to_vec());
+                        })
+                        .await
                     }
                 }
             })
         })
+}
+
+/// Runs the emulated downlink's delay line on its own thread, delivering into `state`. The
+/// thread ends once the returned handle is dropped and the queued datagrams are delivered.
+fn spawn_delivery_thread(link: Arc<Mutex<Link>>, mut state: RxLoop) -> Option<DelayLine<Vec<u8>>> {
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("rqt-client-deliver".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    tracing::error!("cannot build the delivery runtime: {error}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let (line, task) =
+                    DelayLine::spawn_with_task(link, move |mut datagram: Vec<u8>| {
+                        state.handle(&mut datagram)
+                    });
+                if line_tx.send(line).is_ok() {
+                    let _ = task.await;
+                }
+            });
+        })
+        .ok()?;
+    line_rx.recv().ok()
+}
+
+async fn receive_loop(
+    socket: &DataSocket,
+    buffers: &mut RecvBuffers,
+    shutdown: &Notify,
+    mut handle: impl FnMut(&mut [u8]),
+) {
+    loop {
+        let result = tokio::select! {
+            result = buffers.recv_with(socket, |_, datagram| handle(datagram)) => result,
+            _ = shutdown.notified() => break,
+        };
+        if let Err(error) = result
+            && !is_transient_recv_error(&error)
+        {
+            tracing::warn!("data channel receive failed: {error}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 enum BlockSlot {
@@ -265,6 +420,19 @@ struct RxState {
     decode_failures: u64,
     error: Option<String>,
     done: bool,
+    /// Symbols received per block, including those arriving after the block was decoded.
+    received: Vec<u32>,
+    /// Symbols received per block when its decoding succeeded.
+    received_at_decode: Vec<u32>,
+}
+
+/// Per-block receive record, for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRecord {
+    pub block: u32,
+    pub source_symbols: u32,
+    pub received: u32,
+    pub received_at_decode: u32,
 }
 
 /// Hashes decoded blocks in object order, buffering blocks that complete out of order.
@@ -336,6 +504,8 @@ impl TransferRx {
                 decode_failures: 0,
                 error: None,
                 done: num_blocks == 0,
+                received: vec![0; num_blocks as usize],
+                received_at_decode: vec![0; num_blocks as usize],
             }),
             sink,
             verifier,
@@ -366,6 +536,7 @@ impl TransferRx {
 
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
+        state.received[block as usize] += 1;
         if state.done {
             return;
         }
@@ -466,6 +637,7 @@ impl TransferRx {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         state.blocks[block as usize] = BlockSlot::Done;
+        state.received_at_decode[block as usize] = state.received[block as usize];
         state.active.remove(&block);
         state.completed_count += 1;
         if block == state.completed_prefix {
@@ -540,7 +712,10 @@ impl TransferRx {
             })
             .collect();
         TransferFeedback {
+            // Assigned by the caller.
+            sequence: 0,
             highest_pn,
+            reorder_distance: 0,
             completed_prefix: state.completed_prefix,
             completed: state.completed_beyond.iter().copied().collect(),
             progress,
@@ -551,6 +726,19 @@ impl TransferRx {
     pub fn digest(&self) -> Option<[u8; 32]> {
         let hasher = self.hasher.as_ref()?.lock().unwrap();
         (hasher.next == self.layout.num_blocks).then(|| hasher.hasher.clone().finalize().into())
+    }
+
+    /// Per-block receive records (symbols received in total and when decoding succeeded).
+    pub fn block_records(&self) -> Vec<BlockRecord> {
+        let state = self.state.lock().unwrap();
+        (0..self.layout.num_blocks)
+            .map(|block| BlockRecord {
+                block,
+                source_symbols: self.layout.block_symbols(block),
+                received: state.received[block as usize],
+                received_at_decode: state.received_at_decode[block as usize],
+            })
+            .collect()
     }
 
     pub fn counters(&self) -> RxCounters {

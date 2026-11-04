@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -59,6 +60,41 @@ fn split_suffix(text: &str, base: f64) -> Result<(f64, f64)> {
         other => bail!("unknown unit suffix {other:?} in {text:?}"),
     };
     Ok((number, base.powi(exponent)))
+}
+
+/// Parses a duration such as `25ms`, `1.5s`, `500us` or `0`. A bare number is milliseconds.
+pub fn parse_duration(text: &str) -> Result<Duration> {
+    let text = text.trim();
+    let digits_end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits_end);
+    let number: f64 = number
+        .parse()
+        .with_context(|| format!("invalid number in duration {text:?}"))?;
+    let seconds = match unit.trim() {
+        "" | "ms" => number / 1e3,
+        "s" => number,
+        "us" | "µs" => number / 1e6,
+        "ns" => number / 1e9,
+        other => bail!("unknown duration unit {other:?} in {text:?} (use s, ms, us or ns)"),
+    };
+    Duration::try_from_secs_f64(seconds).with_context(|| format!("duration out of range: {text}"))
+}
+
+/// Formats a duration for humans, e.g. `25 ms`, `1.5 s`, `250 µs`.
+pub fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs_f64();
+    let (value, unit) = if seconds >= 1.0 {
+        (seconds, "s")
+    } else if seconds >= 1e-3 || seconds == 0.0 {
+        (seconds * 1e3, "ms")
+    } else {
+        (seconds * 1e6, "µs")
+    };
+    let text = format!("{value:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{text} {unit}")
 }
 
 /// Formats a bit rate for humans, e.g. `1.23 Gbit/s`.
@@ -179,6 +215,21 @@ mod tests {
         assert_eq!(parse_rate("2.5Gbps").unwrap(), 2_500_000_000);
         assert_eq!(parse_rate("100k").unwrap(), 100_000);
         assert!(parse_rate("0").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("25ms").unwrap(), Duration::from_millis(25));
+        assert_eq!(parse_duration("25").unwrap(), Duration::from_millis(25));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("500us").unwrap(), Duration::from_micros(500));
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert!(parse_duration("5 min").is_err());
+        assert!(parse_duration("-1ms").is_err());
+        assert_eq!(format_duration(Duration::from_millis(25)), "25 ms");
+        assert_eq!(format_duration(Duration::from_millis(1500)), "1.5 s");
+        assert_eq!(format_duration(Duration::from_micros(250)), "250 µs");
+        assert_eq!(format_duration(Duration::ZERO), "0 ms");
     }
 
     #[test]

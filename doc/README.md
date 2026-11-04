@@ -58,4 +58,9 @@ cargo build --release -p transport
 .\target\release\transport get name:some\file.bin -o out.bin --server 127.0.0.1:4433 `
     --server-name localhost --ca certs\ca.pem --cert certs\client.pem --key certs\client.key
 .\target\release\transport bench --size 256M --loss 0.1
+.\target\release\transport bench --size 256M --delay 25ms --jitter 5ms --loss 0.01   # emulated WAN
 ```
+
+`bench` and `get` include a netem-like network emulator (delay, jitter, reordering, loss,
+bottleneck rate and queue) applied inside the client to both channels; see
+[usage.md](usage.md#network-emulation-netem-like).

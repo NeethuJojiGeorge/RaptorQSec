@@ -54,7 +54,8 @@ perm_d    = HKDF-Expand(PRK, info("esi permutation", d), 32)
 * AES-128-GCM or AES-256-GCM (default preference AES-256-GCM), via `ring`.
 * The 17-byte header (version/type, session ID, packet number) is authenticated as AAD; the
   transfer ID, block ID, ESI and symbol are encrypted.
-* Replay protection: 4096-packet sliding window checked before and updated after successful
+* Replay protection: 65536-packet sliding window (large enough for ~250 ms of reordering at
+  250k packets/s) checked before and updated after successful
   authentication. Duplicated or replayed packets are discarded (and RaptorQ would ignore
   duplicate ESIs anyway).
 * All data packets of a session have the same size; padding of the last block is
@@ -80,14 +81,23 @@ rate looks moderate. The transport removes that knowledge:
    space only, so no ESI repeats before 2^24 − K repair symbols and source symbols are never
    re-sent.
 3. **Random interleaving.** Every packet's block is drawn uniformly by a CSPRNG (`StdRng`,
-   ChaCha12 seeded from the OS) from the blocks that still have budget, so position and timing
-   do not reveal the block either.
+   ChaCha12 seeded from the OS) from the `interleave_blocks` (default 8) oldest blocks that
+   still have budget, so position and timing do not reveal which of them a packet carries.
 4. **Uniform packets.** Constant packet size and cleartext fields that are independent of the
    content (session ID, sequential packet number).
 
-As a result any drop pattern the attacker chooses is independent of the code structure and
-behaves like random loss of the same rate, which the fountain code absorbs at near-optimal
-overhead (see design.md for measurements).
+As a result, within the set of interleaved blocks any drop pattern the attacker chooses is
+independent of the code structure and behaves like random loss of the same rate, which the
+fountain code absorbs at near-optimal overhead (see design.md for measurements).
+
+Interleaving over a few blocks rather than all blocks in flight is a throughput trade-off
+(design.md, "Optimization round"). What it concedes: a block's packets are concentrated in a
+shorter stretch of the packet sequence, so an attacker who drops a contiguous run of packets
+hits at most `interleave_blocks` blocks, each more heavily. Such drops still cannot target a
+block or an ESI, and cannot make decoding fail, because the shortfall is reported in feedback
+and topped up from fresh repair ESIs. They cost the victim round trips, as a rate-equivalent
+burst of natural loss would. Operators preferring maximal spreading can set `--interleave 0`
+(all blocks with budget) at some cost in throughput on long paths.
 
 ### The permutation
 

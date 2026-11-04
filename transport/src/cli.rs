@@ -11,12 +11,18 @@ use tracing_subscriber::EnvFilter;
 
 use transport::crypto::DEFAULT_ROUNDS;
 use transport::layout::DEFAULT_BLOCK_SYMBOLS;
+use transport::netem::DEFAULT_QUEUE_LIMIT;
+use transport::server::SenderConfig;
 use transport::tls::{self, generate_pki};
-use transport::util::{format_bytes, format_rate, parse_rate, parse_size};
+use transport::util::{
+    format_bytes, format_duration, format_rate, parse_duration, parse_rate, parse_size,
+};
+use transport::wire::control::DEFAULT_EARLY_PACKETS;
 use transport::wire::packet::DEFAULT_UDP_PAYLOAD;
 use transport::{
-    AeadAlgorithm, Client, ClientConfig, FetchOptions, FetchReport, ObjectId, ObjectStore, Output,
-    RateConfig, Server, ServerConfig, Verification,
+    AeadAlgorithm, BurstLength, Client, ClientConfig, FetchOptions, FetchReport, Impairment,
+    JitterDistribution, LinkProfile, ObjectId, ObjectStore, Output, RateConfig, Server,
+    ServerConfig, Verification,
 };
 
 #[derive(Parser)]
@@ -75,9 +81,36 @@ struct SenderTuning {
     /// Maximum source symbols per block (at most 56403).
     #[arg(long, default_value_t = DEFAULT_BLOCK_SYMBOLS)]
     block_symbols: u32,
-    /// Encoded blocks kept in flight per transfer.
-    #[arg(long, default_value_t = 32)]
+    /// Blocks per transfer in flight (sent, not yet reported decoded); should cover the
+    /// bandwidth-delay product. Cheap: waiting blocks need no encoder.
+    #[arg(long, default_value_t = SenderConfig::default().window_blocks)]
     window: usize,
+    /// Block encoders held in memory per session (each ≈ 2 × block symbols × symbol size).
+    #[arg(long, default_value_t = SenderConfig::default().max_encoded_blocks)]
+    max_encoders: usize,
+    /// Interleave each packet among this many oldest blocks with budget left (0 = all).
+    #[arg(long, default_value_t = SenderConfig::default().interleave_blocks)]
+    interleave: usize,
+    /// Symbols beyond K in a block's first budget (decoding fails with probability
+    /// about 256^-(extra+1); failures cost a one-symbol top-up).
+    #[arg(long, default_value_t = SenderConfig::default().initial_extra_symbols)]
+    extra_symbols: u32,
+    /// Safety margin of symbol budgets in standard deviations of the expected losses; lower
+    /// means less overhead but more top-up round trips.
+    #[arg(long, default_value_t = SenderConfig::default().budget_sigma)]
+    budget_sigma: f64,
+    /// Safety margin once all blocks of a transfer are scheduled (the tail, where each extra
+    /// top-up round trip delays completion).
+    #[arg(long, default_value_t = SenderConfig::default().tail_budget_sigma)]
+    tail_budget_sigma: f64,
+    /// Fraction of the estimated loss rate added to first budgets in the bulk of a transfer
+    /// (losses there are repaired by top-ups, which the window hides).
+    #[arg(long, default_value_t = SenderConfig::default().bulk_loss_factor)]
+    bulk_loss_factor: f64,
+    /// Target probability that a transfer's last blocks need a top-up round trip (sets the
+    /// tail margin, at least --tail-budget-sigma).
+    #[arg(long, default_value_t = SenderConfig::default().tail_miss_probability)]
+    tail_miss_probability: f64,
     /// Feistel rounds of the ESI permutation (even, at least 4).
     #[arg(long, default_value_t = DEFAULT_ROUNDS)]
     prp_rounds: u8,
@@ -93,6 +126,11 @@ impl SenderTuning {
     fn validate(&self) -> Result<()> {
         if self.prp_rounds < 4 || !self.prp_rounds.is_multiple_of(2) {
             bail!("--prp-rounds must be even and at least 4");
+        }
+        if self.interleave > 0 && self.max_encoders < 2 * self.interleave {
+            bail!(
+                "--max-encoders must be at least twice --interleave (blocks being sent plus prefetched)"
+            );
         }
         Ok(())
     }
@@ -110,6 +148,13 @@ impl SenderTuning {
         config.max_udp_payload = self.max_udp_payload;
         config.max_block_symbols = self.block_symbols;
         config.sender.window_blocks = self.window;
+        config.sender.max_encoded_blocks = self.max_encoders;
+        config.sender.interleave_blocks = self.interleave;
+        config.sender.initial_extra_symbols = self.extra_symbols;
+        config.sender.budget_sigma = self.budget_sigma;
+        config.sender.tail_budget_sigma = self.tail_budget_sigma;
+        config.sender.bulk_loss_factor = self.bulk_loss_factor;
+        config.sender.tail_miss_probability = self.tail_miss_probability;
         config.sender.prp_rounds = self.prp_rounds;
         config.aead = self.aead.clone();
         config.enable_gso = !self.no_gso;
@@ -198,9 +243,75 @@ struct GetArgs {
     /// Acceptable data-channel AEAD algorithms, in order of preference.
     #[arg(long = "aead", default_values = ["aes-256-gcm", "aes-128-gcm"])]
     aead: Vec<AeadAlgorithm>,
-    /// Testing aid: drop this fraction of received datagrams.
-    #[arg(long, default_value_t = 0.0)]
-    simulate_loss: f64,
+    /// Packets buffered while a transfer's `Accept` is delayed (~1.4 KB each); the server
+    /// sends no more than this before the first feedback of a transfer.
+    #[arg(long, default_value_t = DEFAULT_EARLY_PACKETS)]
+    early_packets: u32,
+    #[command(flatten)]
+    netem: NetemArgs,
+}
+
+/// Network emulation (netem-like) applied by the client to everything it sends and receives.
+#[derive(Args)]
+#[command(next_help_heading = "Network emulation (netem-like, applied in the client)")]
+struct NetemArgs {
+    /// One-way delay added in each direction (e.g. 25ms; the RTT grows by twice this).
+    #[arg(long, default_value = "0ms", value_parser = parse_duration)]
+    delay: Duration,
+    /// Delay variation: delay ± jitter (uniform) or standard deviation (normal).
+    #[arg(long, default_value = "0ms", value_parser = parse_duration)]
+    jitter: Duration,
+    /// Jitter distribution: uniform or normal.
+    #[arg(long, default_value = "uniform")]
+    jitter_distribution: JitterDistribution,
+    /// Correlation time of the jitter (e.g. 20ms): the delay drifts smoothly instead of being
+    /// drawn independently per packet, like queueing delay. Omit for independent jitter.
+    #[arg(long, alias = "jitter-correlation-time", value_parser = parse_duration)]
+    jitter_time: Option<Duration>,
+    /// Keep datagrams in order despite jitter (netem reorders by default).
+    #[arg(long)]
+    no_reorder: bool,
+    /// Average loss probability in each direction, e.g. 0.01.
+    #[arg(long, alias = "simulate-loss", default_value_t = 0.0)]
+    loss: f64,
+    /// Lose packets in bursts of this mean length (Gilbert model) instead of independently:
+    /// a packet count (e.g. 50pkt) or an outage duration (e.g. 5ms).
+    #[arg(long)]
+    loss_burst: Option<BurstLength>,
+    /// Bottleneck rate in each direction in bits/s (e.g. 100M); unlimited if omitted.
+    #[arg(long, value_parser = parse_rate)]
+    link_rate: Option<u64>,
+    /// Datagrams that may queue at the bottleneck before tail drop.
+    #[arg(long, default_value_t = DEFAULT_QUEUE_LIMIT)]
+    queue_limit: usize,
+    /// Impair only the server-to-client direction (by default both directions).
+    #[arg(long)]
+    downlink_only: bool,
+}
+
+impl NetemArgs {
+    fn impairment(&self) -> Result<Option<Impairment>> {
+        let profile = LinkProfile {
+            delay: self.delay,
+            jitter: self.jitter,
+            distribution: self.jitter_distribution,
+            jitter_correlation: self.jitter_time,
+            reorder: !self.no_reorder,
+            loss: self.loss,
+            loss_burst: self.loss_burst,
+            rate_bps: self.link_rate,
+            queue_limit: self.queue_limit,
+        };
+        profile.validate()?;
+        if profile.is_transparent() {
+            return Ok(None);
+        }
+        Ok(Some(if self.downlink_only {
+            Impairment::downlink(profile)
+        } else {
+            Impairment::symmetric(profile)
+        }))
+    }
 }
 
 #[derive(Args)]
@@ -208,9 +319,8 @@ struct BenchArgs {
     /// Size of the random object.
     #[arg(long, default_value = "256M", value_parser = parse_size)]
     size: u64,
-    /// Fraction of datagrams dropped at the receiver.
-    #[arg(long, default_value_t = 0.0)]
-    loss: f64,
+    #[command(flatten)]
+    netem: NetemArgs,
     /// Seed of the random object.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -325,13 +435,12 @@ async fn client_config(
 }
 
 async fn run_get(args: GetArgs) -> Result<()> {
-    if !(0.0..1.0).contains(&args.simulate_loss) {
-        bail!("--simulate-loss must be in [0, 1)");
-    }
+    let impairment = args.netem.impairment()?;
     let mut config = client_config(&args.server, args.server_name.clone(), &args.auth).await?;
     config.max_udp_payload = args.max_udp_payload;
     config.aead = args.aead.clone();
-    config.simulated_loss = args.simulate_loss;
+    config.early_packets = args.early_packets.max(1);
+    config.impairment = impairment;
     let client = Client::connect(config).await?;
     let output = match &args.output {
         Some(path) => Output::File(path.clone()),
@@ -343,6 +452,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
     };
     let report = client.fetch(&args.object, output, &options).await?;
     print_report(&report);
+    print_emulation(&client, &mut EmulationTotals::default());
     if let Some(path) = &args.output {
         println!("  written to {}", path.display());
     }
@@ -352,9 +462,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
 
 async fn run_bench(args: BenchArgs) -> Result<()> {
     args.tuning.validate()?;
-    if !(0.0..1.0).contains(&args.loss) {
-        bail!("--loss must be in [0, 1)");
-    }
+    let impairment = args.netem.impairment()?;
     let pki = generate_pki(&["localhost".into()], "bench-client")?;
     let mut config = ServerConfig::new(
         "127.0.0.1:0".parse()?,
@@ -372,15 +480,29 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     let mut client_config = ClientConfig::new(address, "localhost", vec![pki.ca_cert()?]);
     client_config.identity = Some((pki.client_chain()?, pki.client_key()?));
     client_config.max_udp_payload = args.tuning.max_udp_payload;
-    client_config.simulated_loss = args.loss;
+    client_config.impairment = impairment.clone();
     let client = Client::connect(client_config).await?;
     println!(
-        "session {:016x}: {} data channel, {} byte UDP payloads, simulated loss {:.1}%",
+        "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
         client.session_id(),
         client.aead(),
         client.max_udp_payload(),
-        args.loss * 100.0
+        format_duration(client.rtt())
     );
+    match &impairment {
+        None => println!("network emulation: off (plain loopback)"),
+        Some(impairment) => {
+            println!(
+                "emulated downlink (server -> client): {}",
+                impairment.downlink
+            );
+            println!(
+                "emulated uplink   (client -> server): {}",
+                impairment.uplink
+            );
+        }
+    }
+    let mut totals = EmulationTotals::default();
     for run in 0..args.repeat {
         let object = ObjectId::Random {
             seed: args.seed + u64::from(run),
@@ -390,6 +512,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
             .fetch(&object, Output::Discard, &FetchOptions::default())
             .await?;
         print_report(&report);
+        print_emulation(&client, &mut totals);
     }
     client.close().await;
     shutdown.shutdown();
@@ -415,9 +538,15 @@ fn print_report(report: &FetchReport) {
         report.blocks, report.symbol_size, report.source_symbols
     );
     let counters = &report.counters;
+    // Symbols received beyond the source symbols: sender waste independent of how many
+    // packets the network lost.
+    let excess = counters.symbols_received as f64 / report.source_symbols.max(1) as f64 - 1.0;
     let mut line = format!(
-        "  {} symbols received, {} decode attempts ({} failed)",
-        counters.symbols_received, counters.decode_attempts, counters.decode_failures
+        "  {} symbols received ({:+.2}% vs source symbols), {} decode attempts ({} failed)",
+        counters.symbols_received,
+        excess * 100.0,
+        counters.decode_attempts,
+        counters.decode_failures
     );
     if let Some(sent) = report.packets_sent {
         let overhead = sent as f64 / report.source_symbols.max(1) as f64 - 1.0;
@@ -429,6 +558,27 @@ fn print_report(report: &FetchReport) {
         ));
     }
     println!("{line}");
+}
+
+/// Emulator counters at the end of the previous report, to print per-transfer deltas.
+#[derive(Default)]
+struct EmulationTotals {
+    downlink: transport::netem::LinkStats,
+    uplink: transport::netem::LinkStats,
+}
+
+fn print_emulation(client: &Client, totals: &mut EmulationTotals) {
+    let Some((downlink, uplink)) = client.emulation_stats() else {
+        return;
+    };
+    println!(
+        "  emulator: downlink {}; uplink {}; RTT now {}",
+        downlink.since(&totals.downlink),
+        uplink.since(&totals.uplink),
+        format_duration(client.rtt())
+    );
+    totals.downlink = downlink;
+    totals.uplink = uplink;
 }
 
 #[cfg(test)]
@@ -461,5 +611,99 @@ mod tests {
         .unwrap();
         Cli::try_parse_from(["transport", "bench", "--size", "64M", "--loss", "0.1"]).unwrap();
         assert!(Cli::try_parse_from(["transport", "get", "sha256:zz", "--ca", "x"]).is_err());
+    }
+
+    #[test]
+    fn netem_flags() {
+        let cli = Cli::try_parse_from([
+            "transport",
+            "bench",
+            "--delay",
+            "25ms",
+            "--jitter",
+            "5ms",
+            "--jitter-distribution",
+            "normal",
+            "--loss",
+            "0.01",
+            "--link-rate",
+            "100M",
+        ])
+        .unwrap();
+        let Command::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        let impairment = args.netem.impairment().unwrap().unwrap();
+        assert_eq!(impairment.downlink, impairment.uplink);
+        assert_eq!(impairment.downlink.delay, Duration::from_millis(25));
+        assert_eq!(impairment.downlink.distribution, JitterDistribution::Normal);
+        assert_eq!(impairment.downlink.rate_bps, Some(100_000_000));
+
+        let cli = Cli::try_parse_from([
+            "transport",
+            "get",
+            "random:1:1M",
+            "--ca",
+            "ca.pem",
+            "--simulate-loss",
+            "0.2",
+            "--downlink-only",
+        ])
+        .unwrap();
+        let Command::Get(args) = cli.command else {
+            panic!("expected get");
+        };
+        let impairment = args.netem.impairment().unwrap().unwrap();
+        assert_eq!(impairment.downlink.loss, 0.2);
+        assert!(impairment.uplink.is_transparent());
+
+        let cli = Cli::try_parse_from(["transport", "bench"]).unwrap();
+        let Command::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        assert!(args.netem.impairment().unwrap().is_none());
+
+        let cli = Cli::try_parse_from(["transport", "bench", "--loss", "1.5"]).unwrap();
+        let Command::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        assert!(args.netem.impairment().is_err());
+
+        let cli = Cli::try_parse_from([
+            "transport",
+            "bench",
+            "--loss",
+            "0.02",
+            "--loss-burst",
+            "5ms",
+            "--jitter",
+            "5ms",
+            "--jitter-time",
+            "20ms",
+        ])
+        .unwrap();
+        let Command::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        let profile = args.netem.impairment().unwrap().unwrap().downlink;
+        assert_eq!(
+            profile.loss_burst,
+            Some(BurstLength::Time(Duration::from_millis(5)))
+        );
+        assert_eq!(profile.jitter_correlation, Some(Duration::from_millis(20)));
+        assert!(Cli::try_parse_from(["transport", "bench", "--loss-burst", "50"]).is_err());
+        let cli = Cli::try_parse_from([
+            "transport",
+            "bench",
+            "--loss",
+            "0.6",
+            "--loss-burst",
+            "1pkt",
+        ])
+        .unwrap();
+        let Command::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        assert!(args.netem.impairment().is_err());
     }
 }

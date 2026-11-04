@@ -7,8 +7,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use transport::tls::{Pki, generate_pki};
 use transport::{
-    Client, ClientConfig, FetchOptions, ObjectId, ObjectStore, Output, RateConfig, Server,
-    ServerConfig, ShutdownHandle, Verification,
+    BurstLength, Client, ClientConfig, FetchOptions, Impairment, JitterDistribution, LinkProfile,
+    ObjectId, ObjectStore, Output, RateConfig, Server, ServerConfig, ShutdownHandle, Verification,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -105,7 +105,7 @@ async fn random_object_without_loss() {
 async fn random_object_with_heavy_loss() {
     let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
     let mut config = client_config(&server);
-    config.simulated_loss = 0.25;
+    config.impairment = Some(Impairment::downlink(LinkProfile::lossy(0.25)));
     let client = Client::connect(config).await.unwrap();
     let object = ObjectId::Random {
         seed: 99,
@@ -163,7 +163,7 @@ async fn file_object_to_file_with_small_blocks() {
     store.index_files().unwrap();
     let server = start_server(store, |_, _| {}).await;
     let mut config = client_config(&server);
-    config.simulated_loss = 0.05;
+    config.impairment = Some(Impairment::downlink(LinkProfile::lossy(0.05)));
     let client = Client::connect(config).await.unwrap();
 
     let out = tempfile::tempdir().unwrap();
@@ -324,7 +324,7 @@ async fn adaptive_rate_and_aes128() {
     .await;
     let mut config = client_config(&server);
     config.aead = vec![transport::AeadAlgorithm::Aes128Gcm];
-    config.simulated_loss = 0.1;
+    config.impairment = Some(Impairment::downlink(LinkProfile::lossy(0.1)));
     let client = Client::connect(config).await.unwrap();
     assert_eq!(client.aead(), transport::AeadAlgorithm::Aes128Gcm);
     let report = fetch(
@@ -337,5 +337,201 @@ async fn adaptive_rate_and_aes128() {
     )
     .await;
     assert_eq!(report.verification, Verification::RandomStream);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latency_jitter_and_loss_in_both_directions() {
+    let store = ObjectStore::new(None).unwrap();
+    let data = test_data(1_500_000, 4);
+    store.insert_memory("file", data.clone());
+    let server = start_server(store, |config, _| {
+        config.set_rate(RateConfig::default());
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(15),
+        jitter: Duration::from_millis(5),
+        distribution: JitterDistribution::Normal,
+        loss: 0.05,
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    // Both directions are delayed by ~15 ms, so the QUIC RTT reflects ~30 ms.
+    assert!(
+        client.rtt() >= Duration::from_millis(20),
+        "rtt {:?}",
+        client.rtt()
+    );
+
+    let report = fetch(&client, &ObjectId::Name("file".into()), Output::Memory).await;
+    assert_eq!(report.verification, Verification::Sha256);
+    assert_eq!(report.data.unwrap(), data);
+    // A fetch needs at least one request/response round trip plus data delivery.
+    assert!(report.elapsed >= Duration::from_millis(30));
+
+    let (downlink, uplink) = client.emulation_stats().expect("emulation active");
+    assert!(downlink.offered > report.source_symbols);
+    assert!(downlink.lost > 0 && uplink.offered > 0);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bottleneck_limits_goodput() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.set_rate(RateConfig::default());
+    })
+    .await;
+    let mut config = client_config(&server);
+    let link_rate = 80_000_000;
+    config.impairment = Some(Impairment::downlink(LinkProfile {
+        delay: Duration::from_millis(10),
+        rate_bps: Some(link_rate),
+        queue_limit: 200,
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    let report = fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 21,
+            size: 4 << 20,
+        },
+        Output::Discard,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    assert!(
+        report.goodput_bps() < link_rate as f64,
+        "goodput {} exceeds the emulated bottleneck",
+        report.goodput_bps()
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_loss_and_correlated_jitter() {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.set_rate(RateConfig::default());
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(10),
+        jitter: Duration::from_millis(5),
+        jitter_correlation: Some(Duration::from_millis(20)),
+        loss: 0.03,
+        loss_burst: Some(BurstLength::Time(Duration::from_millis(5))),
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    let report = fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 31,
+            size: 3 << 20,
+        },
+        Output::Discard,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    let (downlink, _) = client.emulation_stats().expect("emulation active");
+    // Smoothly varying delay: little or no reordering despite ±5 ms of jitter.
+    assert!(
+        downlink.max_reorder < Duration::from_millis(2),
+        "reordered by up to {:?}",
+        downlink.max_reorder
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encoder_eviction_and_rebuild_under_loss() {
+    // A tiny encoder budget forces waiting blocks to give up their encoders, so top-ups need
+    // rebuilt encoders; small blocks make many top-ups.
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.sender.max_encoded_blocks = 4;
+        config.sender.interleave_blocks = 2;
+        config.sender.window_blocks = 64;
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(5),
+        loss: 0.1,
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    let options = FetchOptions {
+        block_symbols: Some(64),
+        ..FetchOptions::default()
+    };
+    let object = ObjectId::Random {
+        seed: 41,
+        size: 3 << 20,
+    };
+    let report = tokio::time::timeout(TIMEOUT, client.fetch(&object, Output::Discard, &options))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(report.blocks > 30);
+    assert_eq!(report.verification, Verification::RandomStream);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sending_pauses_until_the_receiver_confirms_the_transfer() {
+    // With a pre-feedback limit of 50 packets the sender must stop after 50 packets of each
+    // transfer and resume once the client's first feedback arrives.
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.sender.pre_feedback_packets = 50;
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(10),
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    for seed in 0..3 {
+        let report = fetch(
+            &client,
+            &ObjectId::Random {
+                seed,
+                size: 2 << 20,
+            },
+            Output::Discard,
+        )
+        .await;
+        assert_eq!(report.verification, Verification::RandomStream);
+    }
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_honors_the_clients_early_packet_limit() {
+    // The server keeps its default limit; the client advertises a buffer of 50 packets, so the
+    // sender must pause each 2 MiB transfer (~1550 packets) until the first feedback.
+    let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
+    let mut config = client_config(&server);
+    config.early_packets = 50;
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(10),
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    for seed in 0..2 {
+        let report = fetch(
+            &client,
+            &ObjectId::Random {
+                seed,
+                size: 2 << 20,
+            },
+            Output::Discard,
+        )
+        .await;
+        assert_eq!(report.verification, Verification::RandomStream);
+    }
     client.close().await;
 }

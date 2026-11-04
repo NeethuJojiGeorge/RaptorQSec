@@ -22,8 +22,9 @@ use crate::tls;
 use crate::udp::{DEFAULT_SOCKET_BUFFER, DataSocket, RecvBuffers, is_transient_recv_error};
 use crate::util::{AbortOnDrop, constant_time_eq};
 use crate::wire::control::{
-    ClientHello, PROTOCOL_VERSION, ServerHello, SessionClientMsg, SessionServerMsg, TransferAccept,
-    TransferClientMsg, TransferServerMsg, read_message, write_message,
+    ClientHello, ControlDatagram, PROTOCOL_VERSION, ServerHello, SessionClientMsg,
+    SessionServerMsg, TransferAccept, TransferClientMsg, TransferServerMsg, read_message,
+    write_message,
 };
 use crate::wire::packet::{
     DEFAULT_UDP_PAYLOAD, Header, MAX_UDP_PAYLOAD, MIN_UDP_PAYLOAD, PacketType,
@@ -357,12 +358,18 @@ async fn handle_connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Re
         registry: shared.registry.clone(),
         session_id,
     };
+    let mut sender_config = shared.sender.clone();
+    // Never send more unconfirmed packets of a transfer than the client can buffer.
+    sender_config.pre_feedback_packets = sender_config
+        .pre_feedback_packets
+        .min(u64::from(hello.early_packets))
+        .max(1);
     let sender = Arc::new(SenderHandle::spawn(
         session_id,
         shared.data_socket.clone(),
         secrets,
         next_pn,
-        shared.sender.clone(),
+        sender_config,
     )?);
 
     write_message(
@@ -389,6 +396,10 @@ async fn handle_connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Re
         connection.clone(),
         shared.clone(),
         session.clone(),
+        sender.clone(),
+    )));
+    let _datagrams = AbortOnDrop(tokio::spawn(read_control_datagrams(
+        connection.clone(),
         sender.clone(),
     )));
 
@@ -434,6 +445,27 @@ async fn handle_connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Re
         "session closed"
     );
     result
+}
+
+/// Forwards `Stats` and `Feedback` snapshots received as QUIC datagrams to the sender. Feedback
+/// for transfers the session does not own is ignored by the sender.
+async fn read_control_datagrams(connection: quinn::Connection, sender: Arc<SenderHandle>) {
+    while let Ok(datagram) = connection.read_datagram().await {
+        match ControlDatagram::decode(&datagram) {
+            Ok(ControlDatagram::Stats(stats)) => sender.send(SenderCommand::Stats {
+                stats,
+                rtt: connection.rtt(),
+            }),
+            Ok(ControlDatagram::Feedback {
+                transfer_id,
+                feedback,
+            }) => sender.send(SenderCommand::Feedback {
+                transfer_id,
+                feedback,
+            }),
+            Err(error) => tracing::debug!("ignoring malformed control datagram: {error:#}"),
+        }
+    }
 }
 
 async fn accept_transfers(

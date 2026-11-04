@@ -1,6 +1,8 @@
 //! Sliding-window replay protection for data-channel packet numbers (as in IPsec/DTLS).
 
-const WINDOW_BITS: u64 = 4096;
+/// Reordering tolerance in packets: about 250 ms at 250k packets/s, so jittery paths do not
+/// turn late (but authentic) packets into losses.
+const WINDOW_BITS: u64 = 65536;
 const WORDS: usize = (WINDOW_BITS / 64) as usize;
 
 /// Tracks recently accepted packet numbers.
@@ -70,6 +72,32 @@ impl ReplayWindow {
     pub fn highest(&self) -> Option<u64> {
         self.highest
     }
+
+    /// Number of accepted packet numbers in `from..=highest`; `from` must lie inside the
+    /// window (`highest - from < WINDOW_BITS`).
+    pub fn count_from(&self, from: u64) -> u64 {
+        let Some(highest) = self.highest else {
+            return 0;
+        };
+        if from > highest {
+            return 0;
+        }
+        debug_assert!(
+            highest - from < WINDOW_BITS,
+            "range outside the replay window"
+        );
+        (from..=highest)
+            .filter(|&pn| {
+                let (word, mask) = Self::bit(pn);
+                self.bitmap[word] & mask != 0
+            })
+            .count() as u64
+    }
+
+    /// Size of the window in packet numbers.
+    pub fn window() -> u64 {
+        WINDOW_BITS
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +127,21 @@ mod tests {
         window.accept(1_000_000);
         assert!(!window.check(1_000_000 - WINDOW_BITS));
         assert!(window.check(1_000_000 - WINDOW_BITS + 1));
+    }
+
+    #[test]
+    fn counts_accepted_packets_in_a_range() {
+        let mut window = ReplayWindow::new();
+        assert_eq!(window.count_from(0), 0);
+        for pn in [1u64, 2, 4, 7, 8, 9] {
+            window.accept(pn);
+        }
+        assert_eq!(window.count_from(0), 6);
+        assert_eq!(window.count_from(3), 4);
+        assert_eq!(window.count_from(8), 2);
+        assert_eq!(window.count_from(10), 0);
+        window.accept(WINDOW_BITS + 3);
+        assert_eq!(window.count_from(10), 1);
     }
 
     #[test]

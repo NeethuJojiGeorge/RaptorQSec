@@ -13,6 +13,7 @@
 | `layout.rs` | `BlockLayout`: partitioning of objects into blocks |
 | `object.rs` | `ObjectId`, `ObjectSource` (file/memory/random), `ObjectStore` (server-side resolver) |
 | `replay.rs` | Sliding replay window |
+| `netem.rs` | Network emulation for benchmarks/tests: `Link` model, `DelayLine`, `ImpairedSocket` (QUIC) |
 | `rate.rs` | `RateController` (fixed / adaptive) and token-bucket `Pacer` |
 | `tls.rs` | rustls/quinn configuration, PEM loading, private CA generation (rcgen) |
 | `udp.rs` | `DataSocket`: quinn-udp based socket with segmentation offload, batched receive |
@@ -41,38 +42,98 @@
 * Tokio tasks: session stats reporter, keepalive/re-bind task, session stream reader, and per
   fetch a feedback loop plus a transfer-stream reader.
 * One receive thread (own current-thread runtime): replay check, AES-GCM open, dispatch of
-  symbols to the transfer's `TransferRx`.
+  symbols to the transfer's `TransferRx`. With network emulation, a second thread runs the
+  emulated downlink and everything after it, and the receive thread only reads and admits.
 * Decoding runs on the rayon pool; decoded blocks are verified, written to the sink and hashed
   in order on those worker threads.
 
 ## Sender: window, scheduling, budgets
 
-Per transfer the sender keeps up to `window_blocks` (default 32) encoded blocks. Encoding
-(`SourceBlockEncoder::new`, which uses raptorq's cached encoding plans) is done ahead of time
-on rayon; finished encoders join the window.
+**Window and encoders.** Per transfer up to `window_blocks` (default 128) blocks are in flight:
+sent or being sent, and not yet reported decoded. A block is either *sendable* (budget left,
+holds an encoder), *waiting* for feedback after its budget is spent, or *rebuilding* its
+encoder. Encoders (`SourceBlockEncoder`, about `2·K·T` bytes: source plus intermediate
+symbols) are limited per session to `max_encoded_blocks` (default 24):
+
+* new blocks are encoded on rayon only a few ahead of need (`interleave_blocks` not yet
+  started);
+* when an encoder is needed and the limit is reached, the encoder of a waiting block is
+  evicted, choosing the most recently finished one (blocks still waiting long after their last
+  packet are the likeliest to need a top-up soon);
+* a top-up for a block without an encoder queues a rebuild, which takes priority over new
+  blocks.
+
+Memory is thus bounded by the encoders while the window, which is only metadata on the server,
+can cover the bandwidth-delay product. With the old design (32 blocks, each holding its
+encoder), a 100 ms RTT path sat idle almost half the time with every block waiting for
+feedback; larger windows of full encoders would have cost ~2.85 MB per block.
 
 Per packet:
 
-1. Pick a slot uniformly at random (CSPRNG) from the *sendable* set: active blocks whose
-   `sequence < budget`. The set is maintained incrementally (O(1) add/remove).
+1. Pick a block uniformly at random (CSPRNG) among the `interleave_blocks` (default 8) oldest
+   blocks that have budget left (a `BTreeSet` ordered by admission). Interleaving over all
+   blocks made every block exhaust its budget at the same time, so the whole window waited for
+   feedback together in waves; drawing from the oldest few staggers completions, and blocks
+   returning for a top-up, being old, are sent first.
 2. Take the next ESI from the block's `SymbolOrder` (ESIs are precomputed in batches of 32).
 3. Write header, encrypted prefix and the symbol straight into the send batch
    (`SourceBlockEncoder::encode_symbol_into`, no allocation), seal in place.
 4. Append to a segmentation-offload batch (≤ 64 000 bytes, ≤ OS segment limit); flush when
    full or before waiting.
 
-**Budgets.** A new block gets `budget = ceil((K + 2 + σ·sqrt((K + 2)·p)) / (1 − p))` symbols,
-where `p` is the smoothed loss estimate and σ = 1: enough that K + 2 symbols arrive with
-≈84% probability (RaptorQ decodes K + h symbols with probability ≈ 1 − 256^−(h+1)).
-When a block has used its budget it waits. On feedback, a waiting block is topped up by
-`symbol_budget(need, 1, p, σ)` once the feedback covers the block's last packet
-(`last_pn ≤ highest_pn`) or a tail-loss timeout `max(2·RTT + 20 ms, 50 ms)` expired. `need`
-comes from the receiver (`K − received`, 1 after a failed decode, 0 while decoding; K if the
-block is unknown to the receiver). Blocks reported decoded leave the window and free a slot.
+**Budgets.** A new block gets `budget = ceil((K + e + σ·sqrt((K + e)·p)) / (1 − p))` symbols,
+where `p` is the loss estimate. Defaults: `e = 0` extra symbols and `σ = 0` in the bulk of a
+transfer, so the receiver gets exactly K symbols on average. About half of the blocks then
+need a small top-up and ~1/256 fail to decode at exactly K symbols and need one more symbol;
+both are hidden by the window, and the waste is a symbol or two per top-up instead of a fixed
+margin on every block. `bulk_loss_factor` (default 1) scales `p` for bulk blocks' first
+budgets; 0 leaves every loss to top-ups (see "Waste and waiting investigation").
 
-This keeps the pipe full (other blocks are sent while one waits) while bounding waste: at
-most the σ-margin plus a couple of symbols per block, rather than an RTT's worth of symbols
-per block as with blind sending until acknowledgement.
+**Tail blocks.** A shortfall in a block whose first budget is sent within the transfer's last
+round trip cannot be hidden by later blocks: it delays completion by a round trip. The last
+`tail_block_count = ceil(rate · (RTT + 20 ms) / block bytes) + interleave_blocks` blocks (and
+every block once all have been scheduled) therefore get a tail margin, for first budgets and
+top-ups. The margin σ is chosen so that the probability that *any* tail block falls short is at
+most `tail_miss_probability` (default 20%): per block `20% / tail_blocks`, about σ = 2.6 for 43
+tail blocks (normal approximation of the binomial loss count), and never below
+`tail_budget_sigma = 2`.
+
+When a block has used its budget it waits. On feedback, a waiting block is topped up by
+`symbol_budget(need, 1, p, σ)` once the feedback covers the block's last packet plus a
+reordering margin (`last_pn + margin ≤ highest_pn`), or a tail-loss timeout
+`max(2·RTT + 20 ms, 50 ms)` expired *and* the receiver's reported `highest_pn` has not advanced
+for `max(RTT/4, 20 ms)`. The timeout exists for blocks whose last packets were lost with nothing
+sent later to reveal it; a receiver whose `highest_pn` still advances is only behind, its
+snapshot undercounts symbols it is about to process, and a timeout top-up from it resends them.
+`need` comes from the receiver (`K − received`, 1 after a failed decode, 0 while decoding; K if
+the block is unknown to the receiver). Blocks reported decoded leave the window.
+
+**Reordering margin.** On a reordering path, packets sent before `highest_pn` may still be in
+flight, and the receiver would count them as missing, causing over-sending. Each feedback
+snapshot carries the receiver's recent reordering distance (decaying maximum of
+`highest_pn − pn` over late packets) and `Stats` messages carry the per-interval maximum; the
+sender uses 1.25 × the larger of the snapshot's value and its own decaying maximum (×0.98 per
+`Stats`) as `margin`, similar to TCP's adaptive reordering threshold. Carrying the value in
+the snapshot itself matters at session start, when the first feedback can arrive before any
+`Stats` reporting reordering. Without reordering the margin is 0.
+
+**Feedback freshness.** `Feedback` and `Stats` travel as unreliable QUIC datagrams with a
+per-transfer sequence number; stale or duplicated snapshots are ignored. On ordered streams, a
+lost uplink packet held back every later snapshot by about a round trip.
+
+**Pre-feedback limit.** At most `min(ClientHello::early_packets, pre_feedback_packets)`
+packets of a transfer (default 65536) are sent before the receiver's first feedback for it
+(protocol rule, see protocol.md). Without it, a lost `Accept` at Gbit/s made the client drop
+the overflow of its buffer for unregistered transfers, and the sender resent those blocks in
+full (observed: up to 50% extra packets on unlucky transfers). The limit must exceed a round
+trip of data: the earlier fixed 16384 packets paused every transfer for ~50–70 ms at 100 ms RTT.
+
+**Statistics.** At debug level (`--log transport::server::sender=debug`) the sender logs, per
+transfer, top-ups (feedback- or timeout-triggered), top-up symbols, time idle with every block
+waiting (`idle_ms`) and the part of it after all blocks were scheduled (`idle_tail_ms`), time
+waiting for the pacer, and the final rate, loss and reordering estimates. At trace level it
+logs a `block send record` per block (initial budget, symbols sent, top-ups); the client logs
+the matching `block receive record` (symbols received in total and when decoding succeeded).
 
 ## Receiver
 
@@ -91,15 +152,29 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
 * **Fixed** (`--fixed-rate`): pace at `--max-rate`.
 * **Adaptive** (default): delivery-rate based, BBR-like. Inputs are the `SessionStats`
   counters (sampled every ≥ 32 packets or ≥ 20 ms): delivery rate = Δbytes/Δt at the receiver,
-  loss = 1 − Δpackets/Δhighest_pn.
-  * Startup doubles the rate each sample until the windowed-max delivery rate stops growing
-    by 25% for three samples.
+  loss = 1 − Δsettled_packets/Δsettled_pn. The *settled* counters (protocol.md) only cover
+  packets that trail the newest by more than the reordering depth, computed by the receiver
+  from its replay bitmap; plain `packets`/`highest_pn` counted packets overtaken by reordering
+  as lost until they arrived, which inflated the loss estimate (and with it every budget),
+  above all at session start when the reordering backlog first builds up (measured: +2 to 12%
+  extra symbols on the first transfer of a session with ±5 ms independent jitter; now 0%).
+  The budget loss estimate is a moving average with a 0.5 s time constant (arithmetic mean
+  over the first samples). Per-sample loss is not clamped at 0, only the result.
+  * Startup sets the rate to at least 2× the (loss-compensated) delivery rate on every sample,
+    and checks growth once per round trip (as in BBR): when the windowed-max delivery rate has
+    not grown by 25% for three round trips it switches to probing. Judging growth per sample
+    instead left startup after a fraction of an RTT on long paths (found with the emulator: a
+    50 ms RTT path ran at a third of the achievable rate).
   * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 40 ms)) around
     the windowed maximum delivery rate (window max(10·RTT, 500 ms)).
-  * The minimum loss over the last 5 s is treated as random (non-congestive) loss and
-    compensated (`rate / (1 − loss_floor)`, floor capped at 50%), so random loss does not
-    throttle the transfer, while congestion caps the delivery rate itself.
+  * The minimum loss over the last 5 s, measured over intervals of at least max(RTT, 100 ms)
+    so reordering averages out, is treated as random (non-congestive) loss and compensated
+    (`rate / (1 − loss_floor)`, floor capped at 50%), so random loss does not throttle the
+    transfer, while congestion caps the delivery rate itself.
   * Samples taken while the sender was idle (app-limited) can only raise the estimate.
+* The QUIC control connection uses quinn's BBR congestion controller. With the default (Cubic),
+  random loss on the uplink collapsed the client's congestion window and delayed feedback,
+  costing ~20% throughput at 10% loss and 100 ms RTT.
 * A client's `max_rate_bps` caps the session rate while its transfer is active.
 * `Pacer`: token bucket, burst = max(64 KiB, 2 ms of data); waits ≥ 2 ms are spent in the
   command `select!`, shorter ones in `thread::sleep`.
@@ -125,7 +200,7 @@ uses 0 there and carries its own 32-bit block ID.
 Release build, Windows, loopback, AES-256-GCM, 1400-byte UDP payloads (T = 1352),
 256 MiB `random:` object, K = 1024 (`transport bench`):
 
-| Simulated loss | Goodput | Packets sent / source symbols − 1 | Minimum possible |
+| Loss (server → client only) | Goodput | Packets sent / source symbols − 1 | Minimum possible |
 |---|---|---|---|
 | 0% | 2.7–3.3 Gbit/s | 0.20% | 0% |
 | 10% | 2.55 Gbit/s | 12.50% | 11.1% |
@@ -137,14 +212,283 @@ Throughput on loopback is bounded by a single sender thread and a single receive
 (per-datagram receive on Windows, where quinn-udp does not batch receives); see AGENT.md for
 scaling ideas.
 
+### With emulated latency and jitter
+
+Same setup, adaptive rate control, network emulation in both directions
+(`transport bench --size 256M --delay … --jitter … --loss …`). "Overhead" is
+`packets sent / source symbols − 1`; "before" is the first version of the transport, before the
+fixes the emulator motivated (per-RTT startup, unbiased loss estimate, reordering margin, BBR on
+the control connection).
+
+| One-way delay | Jitter | Loss (each direction) | Goodput | Overhead | Before |
+|---|---|---|---|---|---|
+| 0 | – | 0 | 3.2–3.4 Gbit/s | 0.20% | same |
+| 10 ms | – | 0 | 2.52 Gbit/s | 0.21% | 2.47 Gbit/s |
+| 25 ms | – | 0 | 1.80 Gbit/s | 0.22% | 736 Mbit/s |
+| 25 ms | ±5 ms uniform | 0 | 1.83 Gbit/s | 1.23% | 742 Mbit/s, 4.06% |
+| 25 ms | ±5 ms, `--no-reorder` | 0 | 1.79 Gbit/s | 0.20% | 740 Mbit/s |
+| 50 ms | – | 0 | 1.36–1.39 Gbit/s | 0.20% | 442 Mbit/s |
+| 50 ms | ±10 ms uniform | 2% | 626 Mbit/s | 3.53% | 423 Mbit/s, 10.7% |
+| 50 ms | – | 10% | 846 Mbit/s | 12.45% | – |
+| 50 ms | – | 10% downlink only | 1.50 Gbit/s | 12.58% | – |
+| 50 ms | ±10 ms uniform | 10% | 405 Mbit/s | 14.78% | – |
+
+Observations:
+
+* Throughput falls with RTT mainly because each block waits about one RTT for feedback before
+  its top-up, so the 32-block window covers fewer bytes per RTT; `--window` trades memory for
+  throughput on long paths.
+* Reordering cost 0.4–2.5% overhead with the reordering margin (4% without).
+* Loss on the uplink (control channel) cost throughput: feedback rode on ordered QUIC
+  streams, so a lost uplink packet delayed all later feedback by about one RTT (head-of-line
+  blocking). Fixed later by sending feedback as QUIC datagrams (see "Optimization round").
+
+### Burst loss and correlated jitter
+
+Measured with the version before the optimization round below.
+`transport bench --size 256M --delay 25ms …`, emulation in both directions, 4 transfers per
+row unless noted. "Received beyond K" is `symbols received / source symbols − 1`: what the
+sender over-delivered, independent of how many packets the network dropped (the bench prints
+it). Ranges are over the repeated transfers; the realized loss of time-based bursts varies a
+lot between transfers because each one sees only a few outages.
+
+| Loss (2% average) | Received beyond K | Realized loss | Goodput (first transfer) |
+|---|---|---|---|
+| independent | +0.67 … +0.78% | 1.99–2.03% | 1.54 Gbit/s |
+| bursts of 10 packets (1 run) | +0.77% | 2.12% | 1.72 Gbit/s |
+| bursts of 100 packets | +1.09 … +1.81% | 1.8–3.0% | 1.64 Gbit/s |
+| 1 ms outages | +0.43 … +4.39% | 1.2–2.6% | 1.35 Gbit/s |
+| 10 ms outages | +0.32 … +4.29% | 0.2–7.6% | 1.46 Gbit/s |
+| 50 ms outages (1 run) | +0.28% | 3.42% | 1.56 Gbit/s |
+
+| Jitter (2 transfers each) | Reordering seen by the emulator | Received beyond K | Goodput (1st / 2nd) |
+|---|---|---|---|
+| ±5 ms independent | 98% of packets, by up to 10 ms | +0.43 … +2.50% | 2.00 / 2.17 Gbit/s |
+| ±5 ms, `--jitter-time 20ms` | none | +0.20% | 1.89 / 2.62 Gbit/s |
+| σ 5 ms normal, `--jitter-time 20ms` | none | +0.20% | 2.03 / 2.60 Gbit/s |
+| ±10 ms, `--jitter-time 5ms` (jitter > τ) | 34–38%, by up to 10–13 ms | +0.43 … +0.56% | 1.90 / 2.38 Gbit/s |
+| ±5 ms, τ 20 ms, 2% loss in 1 ms outages | none | +0.66 … +0.90% | 1.50 / 2.20 Gbit/s |
+
+(This jitter table was first published with numbers from a stale build that still contained an
+experimental loss-estimator change: restoring a file with `Copy-Item` kept its old
+modification time, so cargo did not recompile it. The values above were re-measured with a
+clean build of that version.)
+
+Observations:
+
+* Bursts shorter than the interleaving depth behave like independent loss: random block
+  selection spreads a 10-packet burst over ~10 of the 32 blocks in the window.
+* Bursts of ~100 packets to a few milliseconds cost roughly 0.5–3 extra percent of symbols with
+  high variance. An outage takes symbols from every block in the window at once, so all of
+  them fall short together and are topped up in the same round, each with its own safety
+  margin. Smoothing the loss estimate used for budgets (EWMA weight capped at 5% instead of
+  50%) made no measurable difference for bursts.
+* Very long outages (≫ RTT) appear to cost little extra (single run: +0.28%): the whole
+  window stalls, feedback reports the exact shortfall, and top-ups resume afterwards.
+* Correlated jitter removes reordering without hurting throughput. Independent jitter still
+  wasted up to 2.5%: reordering inflated the loss estimate (fixed in the optimization round).
+
+### Optimization round
+
+Measured with an explicit matrix (`scripts/bench-matrix.ps1`, 4 transfers per scenario,
+256 MiB `random:` objects, emulation in both directions, means including the first transfer
+of each session, which also runs the rate controller's startup). "Before" is the version
+above, built from git in a separate worktree and run with the same matrix; loopback and 50 ms
+rows are from a back-to-back pair of runs (single runs on this machine vary by about ±10%).
+
+| Scenario | Goodput before → after | Received beyond K | Total overhead |
+|---|---|---|---|
+| loopback | 3.48 → 4.12 Gbit/s | 0.20 → 0.00% | 0.20 → 0.00% |
+| 50 ms RTT | 2.55 → 3.52 Gbit/s | 0.23 → 0.00% | 0.23 → 0.00% |
+| 100 ms RTT, 2% loss | 1.47 → 2.08 Gbit/s | 0.71 → 0.26% | 2.77 → 2.30% |
+| 100 ms RTT, 10% loss | 1.11 → 2.09 Gbit/s | 2.72 → 0.52% | 14.07 → 11.68% (minimum 11.11%) |
+| 50 ms RTT, 2% loss in 1 ms outages | 2.02 → 3.11 Gbit/s | 1.37 → 1.47% | 3.35 → 3.47% |
+| 50 ms RTT, ±5 ms correlated jitter, 2% loss | 2.00 → 2.77 Gbit/s | 0.72 → 0.27% | 2.80 → 2.32% |
+| 50 ms RTT, ±5 ms independent jitter, 2% loss | 1.36 → 2.52 Gbit/s | 1.43 → 0.31% | 3.51 → 2.34% |
+
+Changes, in the order they were found (each verified with the matrix before keeping it):
+
+1. **Oldest-first interleaving** (`interleave_blocks = 8`): with uniform interleaving over all
+   32 blocks, budgets ran out simultaneously and the window waited for feedback in waves
+   (50 ms RTT: 2.45 → 3.28 Gbit/s).
+2. **Feedback as QUIC datagrams**: uplink loss had stalled ordered feedback streams
+   (100 ms RTT, 10% loss: 1.17 → 1.91 Gbit/s together with 1).
+3. **Large window with encoder eviction**: idle time with every block waiting dropped from
+   ~46% to near zero at 100 ms RTT while server memory fell from ~91 MB to ~66 MB.
+4. **Lean budgets with a tail margin**: 0 extra symbols and σ = 0 in the bulk, σ = 2 in the
+   tail. Without loss the receiver now gets exactly K symbols per block; at 10% loss the total
+   overhead is within 0.6 points of the theoretical minimum.
+5. **Pre-feedback limit**: fixed transfers that resent up to 50% after a lost `Accept`.
+6. **Reordering-proof loss measurement** (settled counters, reordering depth in each feedback
+   snapshot, 0.5 s moving average): removed the remaining waste under independent jitter
+   (first transfer of a session: up to +12% → 0%).
+
+Tried and not kept:
+
+* Larger fixed windows of full encoders (64–160): same throughput as the eviction design but
+  2–5× the memory.
+* A smoothed loss estimate as a remedy for burst-loss waste: no effect on bursts. It does help
+  under reordering and is part of change 6.
+
+Remaining limits:
+
+* Burst loss of ~1 ms still costs about 1.5% extra symbols with high variance. The suspected
+  cause (every top-up carries its own margin) turned out wrong; see "Waste and waiting
+  investigation" below.
+* Small objects are dominated by round trips: an 8 MiB object at 100 ms RTT completes at
+  0.3–0.5 Gbit/s whatever the margins.
+* Goodput at 100 ms RTT with loss (~2.1 Gbit/s) is below loss-free 50 ms (~3.5 Gbit/s); each
+  top-up round still keeps a block in the window for an extra RTT. (Investigated below: the
+  waiting was mostly the pre-feedback pause and the tail.)
+
+### Waste and waiting investigation
+
+Two questions: is the high variance of waste under ~1 ms outages a bug, and what makes
+transfers wait for top-ups? Method: per-block records from both ends (initial budget, symbols
+sent and top-ups at the sender; symbols received in total and at decoding at the receiver,
+joined on `(transfer, block)`), idle time split into bulk and tail, and outlier counts over
+48–64 transfers per configuration, since the rare effects below hit ~5% of transfers.
+
+**No packet is critical.** Any K symbols (rarely K + 1) decode a block, so it does not matter
+*which* packets are lost, only *how many* per block. A block waits only when fewer than K of
+its symbols arrive; it then needs a top-up, which costs a round trip unless other blocks keep
+the link busy meanwhile.
+
+**Burst variance is expected.** With 1 ms outages at 2% average loss, 103–107 of 194 blocks of
+a transfer lost *nothing*, yet each had been given the average-loss surplus (~2%) in its first
+budget, all of it received beyond K. Waste in those blocks was 1.37–1.49% of K; topped-up
+blocks added only 0.07–0.10%. Under independent loss every block loses about the average, so
+the surplus is used (0.24–0.29% total). How many blocks an outage hits depends on where the
+few outages of a transfer fall, hence the variance. The cure is not adding loss to first
+budgets in the bulk (`--bulk-loss-factor 0`, waste 1.56% → 0.66% with less variance), which
+costs ~5% throughput under independent loss because most blocks then need a top-up.
+
+**An emulator artifact, and a transport weakness it exposed.** About 5% of transfers with
+±5 ms jitter and 2% loss wasted 2–17% (3 of 48; one session decayed 6.2 → 2.3 → 0.6%). Cause:
+the client's single receive thread read the socket, ran the emulator and decoded. When it fell
+briefly behind, datagrams queued in the socket; the emulator timestamps datagrams when read, so
+it admitted a backlog of thousands at once and the jitter shuffled the whole burst, reordering
+by 10,000–16,000 packets and delivering up to 55 ms late (a real ±5 ms path reorders by ~10 ms).
+The sender's tail-loss timeout then fired on blocks whose symbols were merely queued and
+resent them from stale feedback (98 timeout top-ups, 60,000 symbols in one transfer), and the
+reordering inflated the loss estimate for the rest of the session. Fixes: a separate emulator
+delivery thread (above), and the timeout now requires the receiver's `highest_pn` to have
+stalled, which also protects real slow receivers. After both: 0 of 64 transfers above 1%
+(maximum 0.49%).
+
+**Waiting.** With every block waiting for feedback (`idle_ms`) at 100 ms RTT, 256 MiB:
+
+| | idle in bulk | idle in tail |
+|---|---|---|
+| no loss, before | 60–70 ms | ~100 ms (1 RTT) |
+| 2% or 10% loss, before | 70 ms | ~200 ms (2 RTT) |
+| 2% or 10% loss, after | ~0–30 ms | ~100 ms in most transfers |
+
+* The bulk idle was the pre-feedback limit: 16384 packets last ~50 ms at 3.4 Gbit/s, less than
+  a round trip, so every transfer paused until its first feedback. The client now advertises
+  its buffer (`early_packets`, default 65536); loss-free 100 ms RTT went from 3.31 to
+  3.54–3.62 Gbit/s.
+* One RTT of tail idle is inherent: the sender learns that the last block decoded a round trip
+  after sending it.
+* The second RTT under loss was a top-up round for the last blocks, whose first budgets had no
+  margin. Tail sizing (above) gives the last round trip of blocks a margin that makes a
+  shortfall unlikely across all of them.
+
+Trade-offs, measured interleaved (configurations alternated round by round, 5 rounds, warm
+transfers 2–3 of each session only; machine noise is about ±10% between separate runs):
+
+| 100 ms RTT | no tail margin | miss probability 5% | miss probability 20% (default) |
+|---|---|---|---|
+| 2% loss: goodput / beyond K | 2.58 Gbit/s / 0.26% | 2.69 Gbit/s / 0.87% | 2.85 Gbit/s / 0.73% |
+| 10% loss: goodput / beyond K | 2.27 Gbit/s / 0.51% | 2.64 Gbit/s / 1.74% | 2.71 Gbit/s / 1.75% |
+
+| 50 ms RTT, 2% loss in 1 ms outages (miss probability 5%) | goodput | beyond K |
+|---|---|---|
+| `--bulk-loss-factor 1` (default) | 3.02 Gbit/s | 1.56% (1.06–2.61) |
+| `--bulk-loss-factor 0` | 2.99 Gbit/s | 0.66% (0.30–1.04) |
+
+(Under independent loss, factor 0 cost ~5% goodput at 100 ms RTT for ~0.1 points less waste.)
+
+* Tail margins buy 4–16% goodput for 0.5–1.2 points of extra symbols: tail blocks are about a
+  fifth of a 256 MiB transfer at 100 ms RTT (more for smaller objects), each with ~2.6σ. On
+  links where every byte counts, `--tail-miss-probability 1000 --tail-budget-sigma 0` turns
+  them off.
+* `--bulk-loss-factor 0` suits bursty links (half the waste, same goodput); the default stays
+  1 for independent loss.
+
+Full matrix after this round (`scripts/bench-matrix.ps1`, same scenarios as "Optimization
+round"; means include the cold first transfer, the warm transfers 2–4 are listed separately):
+
+| Scenario | Goodput mean (previous round) | Warm transfers | Received beyond K (previous) |
+|---|---|---|---|
+| loopback | 3.81 (4.12) Gbit/s | 3.84–3.96 | 0.00% (0.00%) |
+| 50 ms RTT | 3.48 (3.52) Gbit/s | 3.60–3.76 | 0.00% (0.00%) |
+| 100 ms RTT, 2% loss | 2.66 (2.08) Gbit/s | 2.95–2.99 | 0.68% (0.26%) |
+| 100 ms RTT, 10% loss | 2.48 (2.09) Gbit/s | 2.72–2.78 | 1.44% (0.52%) |
+| 50 ms RTT, 2% loss in 1 ms outages | 2.76 (3.11) Gbit/s | 2.65–3.08 | 1.85% (1.47%) |
+| 50 ms RTT, ±5 ms correlated jitter, 2% loss | 2.90 (2.77) Gbit/s | 3.06–3.10 | 0.55% (0.27%) |
+| 50 ms RTT, ±5 ms independent jitter, 2% loss | 2.73 (2.52) Gbit/s | 2.90–3.02 | 0.46% (0.31%) |
+
+Loss on long paths gained 19–28% goodput, paid for with tail margins (+0.3–0.9 points beyond
+K). The loopback and burst rows are within the machine's run-to-run noise (±10%); the burst
+row's goodput is lower in this run but was equal to the previous version in the interleaved
+comparison above.
+
+## Testing
+
 ## Testing
 
 * Unit tests in every module (`cargo test -p transport --lib`): permutation bijection and
   independence, key schedule and AEAD tamper checks, replay window, layouts, framing, object
-  store path safety, random stream random access, rate controller convergence, bind flow,
-  out-of-order decoding.
+  store path safety, random stream random access, rate controller convergence (including
+  long-RTT startup and reordering noise), bind flow, out-of-order decoding, emulator model
+  (jitter distributions, reordering, loss, bottleneck serialization and tail drop) and delay
+  line timing accuracy.
 * `transport/tests/end_to_end.rs`: real server and client over loopback — random objects with
-  and without (simulated) loss, files to disk with small blocks, in-memory objects by name and
+  and without emulated loss, files to disk with small blocks, in-memory objects by name and
   digest, empty/tiny objects, concurrent fetches, mutual TLS and token enforcement, untrusted
-  server certificates, adaptive rate with AES-128-GCM.
+  server certificates, adaptive rate with AES-128-GCM, latency + normal jitter + loss in both
+  directions, an emulated bottleneck, burst loss with correlated jitter, encoder eviction and
+  rebuild under loss (tiny encoder budget), and the pre-feedback pause (limit lowered to 50
+  packets on the server, and separately advertised as 50 by the client). These were checked by
+  mutation: injecting a panic into the rebuild and resume paths makes them fail, and the
+  client-advertised variant passes again when the server ignores `early_packets`.
 * Ignored exhaustive test: `cargo test --release -p transport --lib full_repair_domain -- --ignored`.
+
+## Network emulation (`netem.rs`)
+
+Used by `bench`, `get` and tests to emulate a path without touching interfaces (details and
+flags in usage.md). The client creates an `EmulatedPath` with one `Link` per direction; each
+`Link` (behind a mutex) decides loss and delivery time for every datagram entering that
+direction, so the control and data channels share loss, bottleneck queue and reordering state:
+
+* **QUIC control channel**: the client endpoint is built with
+  `Endpoint::new_with_abstract_socket` around `ImpairedSocket`, an `AsyncUdpSocket` wrapper.
+  `try_send` pushes datagrams onto the uplink `DelayLine` (never blocks); a reader task feeds
+  received datagrams into the downlink `DelayLine`, whose output channel `poll_recv` drains.
+* **Data channel**: the client's receive thread only reads the socket and pushes copies of
+  received datagrams into a downlink `DelayLine`, which runs on a separate delivery thread
+  (`spawn_delivery_thread`) whose callback runs the normal decrypt/decode path; Binds go
+  through an uplink `DelayLine`. The emulator timestamps datagrams when they are read, so
+  reading must not wait behind decoding (see "Waste and waiting investigation").
+* `DelayLine`: a tokio task with a min-heap ordered by (delivery time, sequence). Timers are
+  armed 1 ms early to offset tokio's rounding up to the next millisecond. On Windows,
+  `TimerResolution` holds `timeBeginPeriod(1)` while emulation is active: measured tokio sleep
+  lateness was ~13 ms with the default 15.6 ms tick and ~1.6 ms with 1 ms resolution.
+* Delay lines are unbounded unless a bottleneck with a queue limit is configured; emulation is
+  a testing aid and should not be enabled in production.
+* **Burst loss** (`LinkProfile::loss_burst`): a Gilbert model (bad state loses everything, good
+  state nothing) parameterized by average loss and mean burst length. `BurstLength::Packets`
+  switches state per datagram; `BurstLength::Time` alternates exponentially distributed bad
+  and good periods in real time (memoryless, so after long idle gaps the state is simply
+  resampled from the stationary distribution).
+* **Correlated jitter** (`LinkProfile::jitter_correlation` τ): an Ornstein–Uhlenbeck process
+  sampled every τ (knot correlation e⁻¹) with variance-preserving interpolation between knots.
+  The value is standard normal at every instant, so uniform jitter maps it through the normal
+  CDF and normal jitter scales it. A first version evaluated the Ornstein–Uhlenbeck process at
+  every packet; the unit test showed it still reordered by ~4 ms at 250k packets/s because the
+  process is rough at millisecond scale, hence the smooth interpolated form, which has delay
+  slope ≈ jitter/τ and does not reorder unless jitter ≳ τ.
+* netem's per-packet correlation percentages are intentionally not implemented (see usage.md).
+* `LinkStats` counts reordered datagrams and the largest overtaking distance, so the bench
+  output shows how much reordering a configuration really produced.

@@ -1,4 +1,12 @@
-# Protocol specification (version 1)
+# Protocol specification (control version 3, data packet version 1)
+
+Version history:
+
+* control protocol 2 added `SessionStats::reorder_distance`;
+* control protocol 3 sends `Stats` and `Feedback` as QUIC datagrams (`ControlDatagram`), adds
+  `TransferFeedback::{sequence, reorder_distance}` and `SessionStats::{settled_pn,
+  settled_packets}`, and introduces the pre-feedback sending limit with the buffer size
+  advertised in `ClientHello::early_packets` (§4).
 
 All integers are big-endian unless stated otherwise. Source of truth: `transport/src/wire/`.
 
@@ -26,17 +34,32 @@ defines the encoding.
   of the session. Closing it ends the session.
 * **Transfer streams**: every further client-opened bidirectional stream carries exactly one
   transfer: `TransferClientMsg` / `TransferServerMsg`.
+* **Datagrams** (RFC 9221): the client sends `Stats` and `Feedback` snapshots as unreliable
+  QUIC datagrams, each the postcard encoding of `ControlDatagram` (`Stats(SessionStats)` or
+  `Feedback { transfer_id, feedback }`) without length prefix. A snapshot that does not fit in
+  `max_datagram_size` (or if the peer does not support datagrams) is sent on its stream as
+  `SessionClientMsg::Stats` / `TransferClientMsg::Feedback` instead. Snapshots are idempotent,
+  so a lost datagram is simply superseded by the next one, whereas on an ordered stream one
+  lost packet would delay every later snapshot by about a round trip (head-of-line blocking).
+  The server ignores datagrams that do not decode and feedback for transfers it does not know.
 
 ### Session messages
 
 | Message | Direction | Fields |
 |---|---|---|
-| `Hello(ClientHello)` | C→S | `version`=1, `auth_token: Option<String>`, `aead: Vec<AeadAlgorithm>` (preference order), `max_udp_payload: u16` |
+| `Hello(ClientHello)` | C→S | `version`=3, `auth_token: Option<String>`, `aead: Vec<AeadAlgorithm>` (preference order), `max_udp_payload: u16`, `early_packets: u32` (pre-feedback buffer, §4) |
 | `Hello(ServerHello)` | S→C | `version`, `session_id: u64` (random, non-zero), `data_port: u16`, `aead` (chosen), `max_udp_payload` (negotiated, `<=` client's) |
 | `Error { message }` | S→C | Session rejected (version, authentication, no common AEAD). |
 | `BindConfirm { challenge: [u8; 16] }` | C→S | Echo of a BindAck challenge (§3). |
 | `DataPathReady { client_addr }` | S→C | The data channel to `client_addr` is validated. |
-| `Stats(SessionStats)` | C→S | Every feedback interval (default 10 ms): `highest_pn`, `packets`, `bytes` (cumulative authenticated server→client datagrams), `timestamp_us` (receiver clock). |
+| `Stats(SessionStats)` | C→S | Every feedback interval (default 10 ms), normally as a datagram: `highest_pn`, `packets`, `bytes` (cumulative authenticated server→client datagrams), `timestamp_us` (receiver clock), `reorder_distance` (largest `highest_pn − pn` of a late packet since the previous `Stats`), `settled_pn` and `settled_packets` (below). |
+
+`settled_pn` is a non-decreasing packet number that trails `highest_pn` by more than the
+recent reordering depth (receiver: 1.25 × the decaying reordering maximum + 64 packets), and
+`settled_packets` is the number of authenticated packets received with packet numbers up to
+`settled_pn` (computed from the replay bitmap). Packets that far behind are either received
+or lost for good, so senders measure loss as `1 − Δsettled_packets / Δsettled_pn`, free of the
+apparent loss that reordered, still-in-flight packets would cause.
 
 The data channel uses UDP port `data_port` at the IP address of the QUIC server.
 
@@ -68,8 +91,14 @@ and `KL ≤ min(requested block_symbols, server limit)`.
 
 `TransferFeedback` (idempotent snapshot of the full receiver state):
 
+* `sequence`: starts at 1 and increases with every snapshot of the transfer; senders ignore a
+  snapshot whose sequence is not greater than that of one already processed (datagrams can be
+  reordered or duplicated);
 * `highest_pn`: highest authenticated packet number whose symbol was processed before the
   snapshot was taken;
+* `reorder_distance`: the receiver's recent reordering depth in packets (decaying maximum of
+  `highest_pn − pn` over late packets, −2% per `Stats` interval); packets up to that far below
+  `highest_pn` may still be in flight, so senders must not count them as lost yet;
 * `completed_prefix`: all blocks below it are decoded;
 * `completed: Vec<u32>`: decoded blocks ≥ `completed_prefix`;
 * `progress: Vec<BlockProgress { block, received, need }>`: every block that has received
@@ -115,7 +144,7 @@ Data packets have a constant size of `45 + T` bytes in a session. The default UD
 1400 bytes gives T = 1352.
 
 Receivers process a datagram as: parse header → check `session_id` → replay check (sliding
-window of 4096 packet numbers) → AEAD open → mark pn as seen → handle. Invalid datagrams are
+window of 65536 packet numbers) → AEAD open → mark pn as seen → handle. Invalid datagrams are
 dropped silently.
 
 ## 3. Data-channel binding (address validation)
@@ -144,16 +173,26 @@ client                                   server
 client                                              server
   |== Request {object, ...} =========================>|  resolve object, compute layout
   |<= Accept {transfer_id, layout, sha256} ===========|
-  |<-- Data (block b, esi e) -------------------------|  window of W encoded blocks,
-  |<-- Data ... --------------------------------------|  randomly interleaved
-  |== Feedback {highest_pn, completed, progress} ====>|  top up / retire blocks
+  |<-- Data (block b, esi e) -------------------------|  blocks in flight, randomly
+  |<-- Data ... --------------------------------------|  interleaved
+  |~~ Feedback {sequence, highest_pn, ...} (dgram) ~~>|  top up / retire blocks
   |   ... decode blocks, write, verify ...            |
   |== Complete {verified} ===========================>|  stop sending
   |<= Done {packets_sent} ============================|
 ```
 
-Data for a transfer may arrive before `Accept` is processed; the client buffers up to 4096
-such authenticated packets for 5 s.
+**Pre-feedback limit.** Data for a transfer may arrive before the client has processed
+`Accept` (for example when the QUIC packet carrying it was lost and is being retransmitted).
+The client advertises in `ClientHello::early_packets` how many authenticated packets of
+transfers it has not registered yet it buffers (default 65536, about 90 MB at the default
+payload size, used only while an `Accept` is delayed; the client keeps that many plus 4096 for
+up to 5 s). A sender sends at most `min(early_packets, own limit)` data packets of a transfer
+before it has received the receiver's first `Feedback` for it, then pauses that transfer until
+feedback arrives. The client sends its first feedback as soon as it registers the transfer.
+Without this rule, a delayed `Accept` at Gbit/s rates made the client discard tens of thousands
+of packets, which the sender then had to resend as whole blocks. The limit should cover a
+round trip at the sending rate: a fixed 16384 packets made every transfer pause for ~50 ms at
+3.4 Gbit/s and 100 ms RTT, waiting for its first feedback.
 
 ### Symbol order (normative for senders, informative for receivers)
 

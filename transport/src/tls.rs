@@ -174,6 +174,7 @@ fn transport_config() -> quinn::TransportConfig {
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(Duration::from_secs(30)).expect("valid idle timeout"),
     ));
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport
 }
 

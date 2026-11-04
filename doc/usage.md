@@ -36,13 +36,29 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--max-rate`, `--initial-rate`, `--fixed-rate` | Rate control (bits/s, e.g. `500M`, `10G`) |
 | `--max-udp-payload` | Largest datagram (default 1400; symbols are 45 bytes smaller) |
 | `--block-symbols` | Max source symbols per block (default 1024, ≤ 56403) |
-| `--window` | Encoded blocks in flight per transfer (default 32) |
+| `--window` | Blocks per transfer in flight, i.e. sent but not yet reported decoded (default 128); should cover the bandwidth-delay product |
+| `--max-encoders` | Block encoders held in memory per session (default 24, at least 2 × `--interleave`) |
+| `--interleave` | Each packet is drawn at random from this many oldest blocks with budget left (default 8; 0 = all) |
+| `--extra-symbols` | Symbols beyond K in a block's first budget (default 0) |
+| `--budget-sigma` | Budget safety margin of bulk blocks in standard deviations of the expected losses (default 0) |
+| `--bulk-loss-factor` | Fraction of the estimated loss rate added to bulk blocks' first budgets (default 1; 0 relies on top-ups for all losses) |
+| `--tail-miss-probability`, `--tail-budget-sigma` | Tail blocks (sent in the transfer's last round trip) get a margin chosen so that the chance any of them needs a top-up round trip is at most this probability (default 0.2), and at least `--tail-budget-sigma` standard deviations (default 2) |
 | `--prp-rounds` | Feistel rounds of the ESI permutation (default 12) |
 | `--aead` | Allowed algorithms (`aes-256-gcm`, `aes-128-gcm`) |
 | `--no-gso` | Disable UDP segmentation offload |
 
-Open both UDP ports in firewalls. Memory per transfer is roughly
-`2 × window × block_symbols × symbol_size` (≈ 90 MB with the defaults).
+Open both UDP ports in firewalls. Server memory per session is bounded by the encoders:
+about `2 × max_encoders × block_symbols × symbol_size` (≈ 66 MB with the defaults). Blocks
+waiting for feedback keep only metadata; if one needs a top-up after its encoder was evicted,
+the encoder is rebuilt. The client holds a partially received block (up to
+`block_symbols × symbol_size`) for each block in flight that it has not decoded yet.
+
+`--interleave` trades throughput against loss-burst spreading. Smaller values stagger block
+completions so fewer blocks wait for feedback at once (higher throughput on long paths). But
+each block's packets are then denser in time, so a burst of consecutive losses hits fewer
+blocks harder (more top-ups), and an on-path attacker dropping a contiguous run of packets
+hits at most `--interleave` blocks rather than the whole window. Block and ESI identities stay
+encrypted either way.
 
 ## Client
 
@@ -55,18 +71,106 @@ transport get random:42:10G ...            # verified, not stored
 
 Without `-o` the object is verified and discarded. Options: `--server-name` (certificate name,
 default: host of `--server`), `--max-rate`, `--block-symbols`, `--max-udp-payload`, `--aead`,
-`--simulate-loss <fraction>` (drops received datagrams, for testing).
+`--early-packets` (packets buffered while a transfer's `Accept` is delayed, default 65536 ≈
+90 MB worst case; the server sends no more than this before the client's first feedback),
+and the network emulation flags below.
 
-Sizes accept binary suffixes (`64K`, `10M`, `1.5G`); rates decimal ones (`500M` = 500 Mbit/s).
+Sizes accept binary suffixes (`64K`, `10M`, `1.5G`); rates decimal ones (`500M` = 500 Mbit/s);
+durations `s`, `ms`, `us` (a bare number is milliseconds).
 
 ## Benchmark
 
 ```
-transport bench --size 1G --loss 0.1 --repeat 3 [--fixed-rate --max-rate 2G] [--block-symbols 4096]
+transport bench --size 1G --repeat 3 [--fixed-rate --max-rate 2G] [--block-symbols 4096] \
+    [--delay 25ms --jitter 5ms --loss 0.01 --link-rate 500M]
 ```
 
 Runs server and client in one process on loopback with mutual TLS and prints goodput,
-overhead (`packets sent / source symbols − 1`) and observed loss.
+overhead (`packets sent / source symbols − 1`), observed loss and, with emulation, the
+emulator's per-direction counters and the measured RTT.
+
+## Network emulation (netem-like)
+
+`bench` and `get` can emulate a network path inside the client process, similar to Linux
+`tc qdisc ... netem`, without configuring interfaces or needing privileges. The client applies
+the impairments to *every* datagram it sends and receives, on both the QUIC control channel and
+the UDP data channel, so feedback and RTT estimates see the same path as the data. With `get`
+the emulation is added on top of the real network to a real server.
+
+| Flag | netem equivalent | Meaning |
+|---|---|---|
+| `--delay 25ms` | `delay 25ms` | One-way delay per direction (RTT grows by twice this) |
+| `--jitter 5ms` | `delay 25ms 5ms` | Delay variation |
+| `--jitter-distribution uniform\|normal` | `distribution normal` | Uniform in `delay ± jitter` (default, as netem) or normal with σ = jitter (clamped at 0) |
+| `--jitter-time 20ms` | (see below) | Correlation time: the delay drifts smoothly instead of being independent per packet |
+| `--no-reorder` | (netem reorders) | Keep packets in order despite jitter |
+| `--loss 0.01` | `loss 1%` | Average loss probability (`--simulate-loss` is an alias) |
+| `--loss-burst 50pkt` / `5ms` | `loss gemodel` | Lose packets in bursts (Gilbert model) with this mean burst length, in packets or as outage duration |
+| `--link-rate 100M` | `rate 100mbit` | Bottleneck rate in bits/s |
+| `--queue-limit 1000` | `limit 1000` | Packets that may wait for the bottleneck before tail drop |
+| `--downlink-only` | netem on one host | Impair only server → client (default: both directions) |
+
+Per direction the model is: loss on entry → bottleneck FIFO (serialization at `--link-rate`,
+tail drop beyond `--queue-limit`) → delay + jitter. Unlike netem, `--queue-limit` counts only
+packets waiting for the bottleneck, not packets in the delay stage, so large delay × rate
+products do not cause drops. Timing precision is about 1 ms (the emulator raises the Windows
+timer resolution to 1 ms while active). Duplication and corruption are not emulated.
+
+Datagrams are timestamped when the emulator reads them from the socket, so with emulation the
+client uses one thread that only reads and admits datagrams and another that delivers, decrypts
+and decodes them. With a single thread, a briefly overloaded client left datagrams queued in
+the socket, and the emulator admitted thousands of them at once and reordered them across the
+whole backlog (up to ~50 ms instead of the configured ±5 ms). If the reader itself falls
+behind (`transport::netem=debug` logs late deliveries), results are not representative.
+
+**Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in
+bursts: in a *bad* state every packet is lost, in a *good* state none (netem's `gemodel` with
+`1-h = 100%`, `1-k = 0`).
+
+* `--loss-burst 50pkt`: bursts of 50 consecutive packets on average, whatever the packet rate.
+* `--loss-burst 5ms`: outages lasting 5 ms on average, separated by good periods of mean
+  `5 ms × (1 − loss) / loss`. At Gbit/s rates a millisecond is a few hundred packets, so this
+  is the natural way to describe link outages. The two directions have independent outages.
+
+With few long outages per transfer, single runs vary a lot (the realized loss of a 1 s
+transfer with 10 ms outages at 2% can be anywhere from 0 to 5%); use `--repeat` and compare
+the "symbols received vs source symbols" figure, which measures the transport's waste
+independently of how much was lost.
+
+**Correlated jitter** (`--jitter-time τ`): without it, every packet draws its own jitter, so
+packets microseconds apart can differ by `2 × jitter` and are reordered heavily (netem
+behaviour). With it, the delay follows a smooth random process: it keeps the configured
+distribution and spread, but neighbouring packets see almost the same delay, it is correlated
+≈ 0.56 after τ and ≈ 0.2 after 2τ, and it changes at a rate of about `jitter / τ`. Packets are
+then not reordered unless the jitter is comparable to τ (e.g. `--jitter 5ms --jitter-time 20ms`
+never reorders; `--jitter 10ms --jitter-time 5ms` reorders by up to ~14 ms). This resembles
+queueing delay that grows and shrinks over tens of milliseconds.
+
+netem's per-packet `CORRELATION` percentages (`delay 100ms 10ms 25%`, `loss 1% 25%`) are
+deliberately not provided: the netem manual notes they are not a true statistical correlation,
+and since they act from one packet to the next, their time scale shrinks to microseconds at
+Gbit/s packet rates.
+
+Each bench report shows, per direction, packets offered, lost, queue drops and how many packets
+were reordered (and by how much at most).
+
+Examples:
+
+```
+transport bench --size 256M --delay 25ms --jitter 5ms                 # 50 ms RTT, heavy reordering
+transport bench --size 256M --delay 25ms --jitter 5ms --jitter-time 20ms   # drifting delay, in order
+transport bench --size 256M --delay 25ms --loss 0.02 --loss-burst 1ms --repeat 4   # 1 ms outages
+transport bench --size 256M --delay 50ms --jitter 10ms --loss 0.02    # long, jittery, lossy
+transport bench --size 64M --delay 10ms --link-rate 100M --queue-limit 200   # bottleneck
+transport get random:1:1G --delay 40ms --jitter-distribution normal --jitter 8ms ...
+```
+
+The first transfer of a session includes the rate controller's startup; with `--repeat`, later
+transfers start at the learned rate and are usually faster.
+
+Library: set `ClientConfig::impairment = Some(Impairment::symmetric(LinkProfile { .. }))` (or
+`Impairment { downlink, uplink }` for asymmetric paths); `Client::emulation_stats()` returns the
+per-direction counters and `Client::rtt()` the measured RTT.
 
 ## Library
 
