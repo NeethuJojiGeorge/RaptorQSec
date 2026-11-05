@@ -408,6 +408,8 @@ pub struct Link {
     burst: BurstState,
     jitter_knots: Option<JitterKnots>,
     stats: LinkStats,
+    /// Drops every datagram while set (testing aid for outages at a chosen time).
+    blackout: bool,
 }
 
 impl Link {
@@ -431,7 +433,13 @@ impl Link {
             burst: BurstState::default(),
             jitter_knots: None,
             stats: LinkStats::default(),
+            blackout: false,
         }
+    }
+
+    /// Starts (`true`) or ends an outage that drops every datagram, counted as lost.
+    pub fn set_blackout(&mut self, blackout: bool) {
+        self.blackout = blackout;
     }
 
     /// Shares a new link between several delay lines.
@@ -451,7 +459,7 @@ impl Link {
     /// sequence number (for stable ordering of equal times), or `None` if it is dropped.
     pub fn admit(&mut self, now: Instant, len: usize) -> Option<(Instant, u64)> {
         self.stats.offered += 1;
-        if self.lose(now) {
+        if self.blackout || self.lose(now) {
             self.stats.lost += 1;
             return None;
         }

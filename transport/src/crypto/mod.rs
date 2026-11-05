@@ -1,6 +1,7 @@
 //! Cryptographic building blocks: session key schedule, packet AEAD and the keyed ESI
 //! permutation.
 
+pub mod insecure;
 mod keys;
 mod prp;
 

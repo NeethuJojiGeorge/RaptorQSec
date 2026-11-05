@@ -1,6 +1,7 @@
 //! Transport server: accepts QUIC control connections and serves objects over the encrypted
 //! UDP data channel.
 
+mod dispersion;
 mod sender;
 mod session;
 

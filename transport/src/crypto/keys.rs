@@ -252,6 +252,9 @@ impl KeyRing {
 
     /// Seals `in_out` in place for packet `packet_number`.
     pub fn seal(&mut self, packet_number: u64, aad: &[u8], in_out: &mut [u8]) -> [u8; TAG_LEN] {
+        if super::insecure::aead_disabled() {
+            return [0; TAG_LEN];
+        }
         self.sealing_key(packet_number)
             .seal(packet_number, aad, in_out)
     }
@@ -264,6 +267,10 @@ impl KeyRing {
         aad: &[u8],
         in_out: &'a mut [u8],
     ) -> Option<&'a mut [u8]> {
+        if super::insecure::aead_disabled() {
+            let len = in_out.len().checked_sub(TAG_LEN)?;
+            return Some(&mut in_out[..len]);
+        }
         let epoch = Self::epoch(packet_number);
         if let Some((_, key)) = self.keys.iter().find(|(e, _)| *e == epoch) {
             return key.open(packet_number, aad, in_out);

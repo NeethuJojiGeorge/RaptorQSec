@@ -197,7 +197,10 @@ impl RateController {
         let delivered_bps =
             stats.bytes.saturating_sub(anchor.bytes) as f64 * 8.0 * 1e6 / elapsed_us as f64;
         let window = (rtt * 10).max(Duration::from_millis(500));
-        while let Some(&(time, _)) = self.bandwidth_samples.front() {
+        // While the sender is idle, old samples are kept (as in BBR): otherwise the first
+        // sample after a pause longer than the window, which covers the idle time, became
+        // the maximum and collapsed the rate, recovering only by 1.25x per gain cycle.
+        while !app_limited && let Some(&(time, _)) = self.bandwidth_samples.front() {
             if now.duration_since(time) > window {
                 self.bandwidth_samples.pop_front();
             } else {
@@ -447,6 +450,49 @@ mod tests {
         assert!(
             rate > bottleneck_bps * 0.7 && rate < bottleneck_bps * 1.4,
             "rate {rate} not near bottleneck"
+        );
+    }
+
+    #[test]
+    fn idle_periods_do_not_collapse_the_rate() {
+        let start = Instant::now();
+        let config = RateConfig {
+            adaptive: true,
+            initial_bps: 10_000_000,
+            min_bps: 1_000_000,
+            max_bps: 10_000_000_000,
+        };
+        let mut controller = RateController::new(config, start);
+        let bottleneck_bps = 400_000_000.0;
+        let interval = Duration::from_millis(20);
+        let (mut pn, mut packets, mut now_us) = (0u64, 0u64, 0u64);
+        let mut now = start;
+        controller.on_stats(now, &stats(0, 0, 0, 0), false, interval);
+        let mut step = |controller: &mut RateController, elapsed: Duration, send_bps: f64, idle| {
+            let sent = (send_bps * elapsed.as_secs_f64() / 8.0 / 1400.0) as u64;
+            pn += sent;
+            packets += sent;
+            now += elapsed;
+            now_us += elapsed.as_micros() as u64;
+            let sample = stats(pn, packets, packets * 1400, now_us);
+            controller.on_stats(now, &sample, idle, interval);
+        };
+        for _ in 0..300 {
+            let send_bps = controller.rate_bps().min(bottleneck_bps);
+            step(&mut controller, interval, send_bps, false);
+        }
+        let before = controller.rate_bps();
+        assert!(before > bottleneck_bps * 0.7, "rate {before}");
+        // Two seconds without anything to send (e.g. between transfers, or paused for lack of
+        // feedback): samples in between, then one spanning a long gap.
+        for _ in 0..100 {
+            step(&mut controller, interval, 0.0, true);
+        }
+        step(&mut controller, Duration::from_secs(2), 1e6, true);
+        let after = controller.rate_bps();
+        assert!(
+            after > bottleneck_bps * 0.5,
+            "rate fell from {before} to {after}"
         );
     }
 

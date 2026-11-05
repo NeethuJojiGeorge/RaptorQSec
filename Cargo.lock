@@ -1681,6 +1681,7 @@ dependencies = [
  "aes",
  "anyhow",
  "clap",
+ "criterion",
  "crossbeam-channel",
  "hex",
  "hkdf",

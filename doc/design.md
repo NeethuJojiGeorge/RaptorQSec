@@ -94,9 +94,25 @@ round trip cannot be hidden by later blocks: it delays completion by a round tri
 `tail_block_count = ceil(rate · (RTT + 20 ms) / block bytes) + interleave_blocks` blocks (and
 every block once all have been scheduled) therefore get a tail margin, for first budgets and
 top-ups. The margin σ is chosen so that the probability that *any* tail block falls short is at
-most `tail_miss_probability` (default 20%): per block `20% / tail_blocks`, about σ = 2.6 for 43
-tail blocks (normal approximation of the binomial loss count), and never below
+most `tail_miss_probability` (default 0.1%): per block `0.1% / tail_blocks`, about σ = 4.1 for
+43 tail blocks (normal approximation of the binomial loss count), and never below
 `tail_budget_sigma = 2`.
+
+The binomial model holds for independent loss only. Under outages a block either escapes or
+loses many symbols at once, so the sender measures the spread (`LossDispersion` in
+`server/dispersion.rs`): for every bulk block whose first budget has been fully reported
+(feedback covers its last packet) it records the excess loss in binomial standard deviations,
+`z = (lost − n p) / sqrt(n p (1 − p))`; blocks that decoded from their first budget count as
+not above expectation (with loss-compensated bulk budgets they lost at most about `n p`). The
+moving average of `max(0, z)²` over ~256 blocks is half the variance ratio for binomial loss;
+the tail σ is multiplied by the square root of that ratio (`loss_dispersion`, at least 1, used
+after 32 blocks; single excesses are capped at 20σ). The scaling adds at most
+`tail_max_margin` (10%) of the block's source symbols beyond the loss-compensated budget (a
+25% cap cost 1.1 more points of symbols for the same tail misses); the binomial margin is never
+cut. `--binomial-tail` turns the scaling off.
+Measured factors: 1.00 under independent loss, ~1.5 with ±5 ms jitter (late packets beyond the
+reordering margin count as lost), 60–100 under 1 ms outages (an outage hitting while only one or
+two blocks are sending costs them 170–230 symbols).
 
 When a block has used its budget it waits. On feedback, a waiting block is topped up by
 `symbol_budget(need, 1, p, σ)` once the feedback covers the block's last packet plus a
@@ -119,7 +135,33 @@ the snapshot itself matters at session start, when the first feedback can arrive
 
 **Feedback freshness.** `Feedback` and `Stats` travel as unreliable QUIC datagrams with a
 per-transfer sequence number; stale or duplicated snapshots are ignored. On ordered streams, a
-lost uplink packet held back every later snapshot by about a round trip.
+lost uplink packet held back every later snapshot by about a round trip. Snapshots are
+cumulative and sent every 10 ms, so losing some costs nothing: the sender keeps sending new
+blocks (up to the window) and tops up waiting blocks from the next snapshot that arrives.
+Measured at 100 ms RTT with 10% loss and with jitter: snapshots encode to at most ~180 bytes
+(only the few partially received blocks are listed) against a ~1400-byte datagram limit, and
+never fell back to the stream.
+
+**Liveness** (`check_liveness`, every 50 ms; `transfer_liveness` decides):
+
+* No feedback for `max(1 s, 4 RTT)`: the transfer pauses (the same mechanism as the
+  pre-feedback pause) and resumes with the next snapshot. Without this, an uplink outage let
+  the sender send its whole window blind, ~180 MB with the defaults, which at low rates is
+  minutes of data (the outage test measured 4487 datagrams in 0.5 s without the pause; with
+  it, fewer than the test's limit of 300).
+* Feedback arrives but shows no progress (the data path is dead while the control channel
+  works, e.g. a firewall or NAT change on the data port): tail-loss timeout top-ups back off
+  ×2 per round without progress (up to ×16), instead of resending every waiting block's
+  shortfall every ~2 RTT indefinitely.
+* `feedback_timeout` (10 s) without feedback, or with data sent that long ago still
+  unreported: the transfer fails with an error to the client. Time with nothing to send (e.g.
+  a slow object source) does not count, only data sent and not reported.
+* The client fails a fetch after `stall_timeout` (30 s) without data, and sends a final
+  snapshot when all blocks are decoded, so the sender stops before `Complete` arrives on the
+  ordered stream.
+
+QUIC keepalives (5 s) and its idle timeout (30 s) still end sessions whose peer disappeared;
+the timeouts above cover a control channel that stays up while transfers make no progress.
 
 **Pre-feedback limit.** At most `min(ClientHello::early_packets, pre_feedback_packets)`
 packets of a transfer (default 65536) are sent before the receiver's first feedback for it
@@ -171,7 +213,11 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     so reordering averages out, is treated as random (non-congestive) loss and compensated
     (`rate / (1 − loss_floor)`, floor capped at 50%), so random loss does not throttle the
     transfer, while congestion caps the delivery rate itself.
-  * Samples taken while the sender was idle (app-limited) can only raise the estimate.
+  * Samples taken while the sender was idle (app-limited) can only raise the estimate, and
+    old samples are not aged out while idle (as in BBR). Before, the first sample after an
+    idle period longer than the window (between transfers, or during a feedback pause)
+    became the maximum, collapsing the rate to the minimum and recovering by only 1.25× per
+    gain cycle (unit test: 400 Mbit/s fell to 1 Mbit/s after 2 s idle).
 * The QUIC control connection uses quinn's BBR congestion controller. With the default (Cubic),
   random loss on the uplink collapsed the client's congestion window and delayed feedback,
   costing ~20% throughput at 10% loss and 100 ms RTT.
@@ -207,10 +253,47 @@ Release build, Windows, loopback, AES-256-GCM, 1400-byte UDP payloads (T = 1352)
 | 30% | 2.04 Gbit/s | 45.68% | 42.9% |
 | 10%, K = 8192 | 2.00 Gbit/s | 11.47% | 11.1% |
 
-All blocks decoded on the first attempt. The ESI permutation costs ≈47 ns per symbol.
-Throughput on loopback is bounded by a single sender thread and a single receive thread
-(per-datagram receive on Windows, where quinn-udp does not batch receives); see AGENT.md for
-scaling ideas.
+All blocks decoded on the first attempt. Throughput on loopback is bounded by a single sender
+thread and a single receive thread (per-datagram receive on Windows, where quinn-udp does not
+batch receives); see AGENTS.md for scaling ideas.
+
+### Cost of the data-channel protection
+
+Per operation (`cargo bench -p transport --bench crypto`, criterion, release, AES-NI; 1397-byte
+data packets, T = 1352, K = 1024):
+
+| Operation | Time | Runs on |
+|---|---|---|
+| seal one packet, AES-128-GCM / AES-256-GCM | 242 / 285 ns (5.4 / 4.6 GiB/s) | sender thread |
+| open one packet, AES-128-GCM / AES-256-GCM | 254 / 295 ns (5.1 / 4.4 GiB/s) | client receive thread |
+| ESI permutation, batches of 32 (as the sender uses it) | 40 ns per ESI (single calls 196 ns) | sender thread |
+| encode one source / repair symbol | 23 / 247 ns | sender thread |
+| encoder setup per block (plan cached) | 1.56 ms, 1.5 µs per source symbol | rayon workers |
+| decode a block with 10% repair symbols | 3.8 ms, 3.7 µs per symbol | rayon workers |
+
+At ~3.8 Gbit/s on loopback (~340k packets/s) the sender thread has ~2.9 µs per packet:
+AES-256-GCM sealing is ~10% of that and the permutation ~1.4%; opening is a similar share of
+the client's receive thread.
+
+End to end (`scripts/bench-crypto.ps1`, build with the `insecure-bench` feature, AES-256-GCM,
+5 rounds interleaved, 10 warm transfers per cell, standard deviations 0.09–0.35 Gbit/s):
+
+| Scenario | AEAD + permutation | AEAD only | permutation only | neither | normal build |
+|---|---|---|---|---|---|
+| loopback | 3.69 Gbit/s | 4.06 (+10.0%) | 4.15 (+12.6%) | 4.43 (+20.1%) | 3.87 (+5.0%) |
+| loopback, 10% loss | 3.01 | 3.08 (+2.5%) | 3.17 (+5.4%) | 3.33 (+10.6%) | 2.93 (−2.4%) |
+| 50 ms RTT | 3.47 | 3.67 (+5.7%) | 3.81 (+9.7%) | 4.22 (+21.5%) | 3.32 (−4.3%) |
+
+* Full protection costs 17–18% of goodput without loss (the unprotected variant is 20–22%
+  faster) and ~10% at 10% loss, where RaptorQ work (repair symbols, decoding) takes a larger
+  share of each packet's CPU time.
+* The AEAD accounts for 5–13%, in line with its share of the per-packet budget above.
+* Switching off the permutation gains more (up to 10%) than computing it costs (~1.4%). The
+  natural order presumably also makes other work cheaper, e.g. encoding source symbols in
+  memory order instead of jumping within each block; not verified.
+* The normal build (no switch checks) differs from the feature build with everything on by
+  −4.3% to +5.0%, with mixed signs: within noise, so the checks themselves cost nothing
+  measurable.
 
 ### With emulated latency and jitter
 
@@ -434,7 +517,78 @@ K). The loopback and burst rows are within the machine's run-to-run noise (±10%
 row's goodput is lower in this run but was equal to the previous version in the interleaved
 comparison above.
 
-## Testing
+### Tail misses versus overhead
+
+A *tail miss* is a transfer in which some tail block needed a top-up, delaying completion by
+about a round trip (counted by the sender as `tail_top_ups`; `idle_tail_ms` shows the delay).
+Sweep with interleaved configurations, 4 transfers × 6 rounds per cell, warm goodput:
+
+| 100 ms RTT | tail misses | idle in tail (median / max) | beyond K | warm goodput |
+|---|---|---|---|---|
+| 2% loss, no tail margin | 24/24 | 207 / 325 ms | 0.26% | 2.36 Gbit/s |
+| 2% loss, p = 0.2 | 4/24 | 107 / 110 ms | 0.69% | 2.64 Gbit/s |
+| 2% loss, p = 0.05 | 2/24 | 107 / 110 ms | 0.76% | 2.66 Gbit/s |
+| 2% loss, p = 0.01 | 1/24 | 105 / 114 ms | 0.80% | 2.71 Gbit/s |
+| 2% loss, p = 0.001 (default) | 0/24 (0/44 with a repeat) | 105 / 110 ms | 0.98% | 2.75 Gbit/s |
+| 10% loss, no tail margin | 24/24 | 209 / 412 ms | 0.47% | 2.10 Gbit/s |
+| 10% loss, p = 0.2 | 5/24 | 106 / 222 ms | 1.45% | 2.21 Gbit/s |
+| 10% loss, p = 0.05 | 2/24 | 106 / 219 ms | 1.46% | 2.40 Gbit/s |
+| 10% loss, p = 0.01 | 0/24 | 106 / 248 ms | 1.78% | 2.21 Gbit/s |
+| 10% loss, p = 0.001 (default) | 0/24 | 106 / 221 ms | 2.12% | 2.46 Gbit/s |
+
+* Under independent loss the binomial model is accurate: the observed miss rate matches the
+  target (p = 0.2: 9/48; p = 0.05: 4/48). Going from p = 0.2 to 0.001 costs +0.3 points of
+  symbols at 2% loss and +0.7 at 10%. Its average goodput effect is small and below this
+  machine's noise: a miss costs one RTT (~13% of a 256 MiB transfer at 100 ms RTT) in ~20% of
+  transfers, i.e. ~2–3% on average; the sweep measured +4%, a later interleaved check −5%.
+  What p = 0.001 buys is predictability: no transfer took the extra round trip (0/68).
+  Without tail margins every transfer pays it: 14–15% less goodput.
+* The occasional 2-RTT tail at 10% loss without any tail top-up comes from bulk blocks whose
+  top-ups chain into the last round trip; tail misses themselves are gone.
+
+Bursty loss (50 ms RTT, 2% loss in 1 ms outages) breaks the binomial model:
+
+| 1 ms outages | tail misses | idle in tail (median) | beyond K | warm goodput |
+|---|---|---|---|---|
+| σ ≈ 4 (p = 0.001) | 17/20 | 91 ms | 1.47% | 2.87 Gbit/s |
+| σ = 8 | 16/20 | 62 ms | 1.92% | 2.75 Gbit/s |
+| σ = 12 | 9/20 | 54 ms | 2.14% | 2.81 Gbit/s |
+| σ = 16 | 7/20 | 56 ms | 3.04% | 2.78 Gbit/s |
+| σ ≈ 4, interleave 16 | 16/20 | 88 ms | 1.44% | 2.85 Gbit/s |
+| σ ≈ 4, interleave 32 | 15/20 | 74 ms | 1.28% | 2.50 Gbit/s |
+
+An outage of ~270 packets lands on the ~8 interleaved blocks, ~34 symbols each, so per-block
+loss varies about 6× more than binomial (standard deviation ~28 symbols instead of ~4.6).
+Deeper interleaving shrinks a block's share of each outage but spreads the block over
+proportionally more outages, reducing the spread only by √I while bunching completions
+(lower goodput). Bringing the median tail to one round trip takes σ ≈ 12 (+0.7 points beyond
+K); its goodput gain at this RTT is below the measurement noise.
+
+**Dispersion-scaled tail margins** (the default since; see "Tail blocks" above). Interleaved
+against the binomial margins, 20 transfers per cell, two runs pooled where marked:
+
+| Scenario | binomial: misses / beyond K | dispersion: misses / beyond K | idle in tail (max) |
+|---|---|---|---|
+| 1 ms outages, 50 ms RTT (4 runs pooled) | 64/80 / 1.6–1.9% | 25/80 / 3.0–3.5% | 136–217 → 114–188 ms |
+| 2% independent loss, 100 ms RTT | 0/20 / 0.90% | 0/20 / 0.95% | unchanged |
+| 10% independent loss, 100 ms RTT | 3/20 / 1.87% | 1/20 / 2.38% (within noise) | unchanged |
+| ±5 ms jitter, 2% loss, 50 ms RTT | 0/20 / 0.60% | 2/20 / 0.62% | 122 → 67 ms |
+
+Goodput was unchanged within noise in every scenario. Under bursts the measured factor is
+60–100 (tail σ 30–40, margins at the 10% cap). The remaining misses come from the long end of
+the outage lengths: e.g. one ~2 ms outage spread over four adjacent tail blocks took ~137
+symbols from each, 3–20 more than their capped margins. Raising the cap to 25% cost 1.1 more
+points without fewer misses at this sample size.
+
+Tried and not kept: a "balanced drain" that picks the last blocks of a transfer in proportion
+to their remaining budgets so they finish together (suspecting outages concentrated on the
+final, lonely blocks): 6/20 misses with it, 7/20 without, same goodput.
+
+Regression check of this round's other changes (liveness, rate-controller idle handling),
+interleaved against the previous commit, 4 rounds × 2 warm transfers, same tail setting:
+loopback 3.76 → 3.67, 50 ms RTT 3.53 → 3.48, ±5 ms jitter with 2% loss 2.86 → 2.68, 100 ms RTT
+with 2% loss 2.66 → 2.72 Gbit/s (standard deviations 0.07–0.22): no difference beyond noise.
+A non-interleaved matrix run had shown all scenarios 5–12% lower, which was machine noise.
 
 ## Testing
 
@@ -453,6 +607,12 @@ comparison above.
   packets on the server, and separately advertised as 50 by the client). These were checked by
   mutation: injecting a panic into the rebuild and resume paths makes them fail, and the
   client-advertised variant passes again when the server ignores `early_packets`.
+* Outage tests switch the emulator's `Link::set_blackout` once data flows: an uplink outage
+  pauses sending and the transfer resumes; a permanent uplink outage makes the server give up
+  ("no feedback"); a downlink outage with feedback still flowing makes it give up ("no data
+  arriving"); and the client's stall timeout. Disabling the pause or the no-data check makes
+  the corresponding test fail. They use 256-symbol blocks: in test builds raptorq computes the
+  encoding plan for K = 1024 in ~6 s, once per encoder started before the first finishes.
 * Ignored exhaustive test: `cargo test --release -p transport --lib full_repair_domain -- --ignored`.
 
 ## Network emulation (`netem.rs`)

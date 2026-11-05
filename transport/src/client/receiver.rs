@@ -672,6 +672,11 @@ impl TransferRx {
         self.finished.notify_one();
     }
 
+    /// Symbols received so far (including duplicates and symbols of decoded blocks).
+    pub fn symbols_received(&self) -> u64 {
+        self.symbols.load(Ordering::Relaxed)
+    }
+
     /// `None` while running, then `Ok` or the first error.
     pub fn outcome(&self) -> Option<Result<(), String>> {
         let state = self.state.lock().unwrap();

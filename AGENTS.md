@@ -11,15 +11,29 @@
 
 ## Commands
 
+**Ask the user before running anything that takes longer than about 30 seconds**: benchmark
+runs and sweeps, the benchmark matrix, repeated test runs, and the full test suite. Say what you
+want to run and roughly how long it takes. Quick builds, single unit tests and short spot
+checks do not need asking.
+
 ```
 cargo build -p transport                     # default member is transport
-cargo test -p transport                      # unit + end-to-end tests (~20 s)
+cargo test -p transport                      # unit + end-to-end tests (~15–40 s)
 cargo test -p raptorq --release              # upstream suite
 cargo test --release -p transport --lib full_repair_domain -- --ignored   # exhaustive PRP check
 cargo clippy -p transport --all-targets      # keep warning-free
 cargo fmt -p transport                       # do not reformat raptorq wholesale
 cargo run --release -p transport -- bench --size 256M --loss 0.1
 cargo run --release -p transport -- bench --size 256M --delay 25ms --jitter 5ms --loss 0.02
+cargo bench -p transport --bench crypto      # per-operation AEAD / permutation / coding costs
+```
+
+Cost of the protection end to end (AEAD and permutation each on/off, interleaved; the feature
+build goes to its own target directory):
+
+```
+cargo build --release -p transport --features insecure-bench --target-dir target\insecure
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-crypto.ps1
 ```
 
 When changing scheduling, feedback or rate control, run the benchmark matrix, not only plain
@@ -87,11 +101,28 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   shortfalls, and timeout top-ups from them resend symbols it is about to process.
 * With emulation, the client's socket reader and the emulator's delivery (decrypt/decode) must
   stay on separate threads: the emulator timestamps datagrams when they are read.
+* Liveness (`check_liveness`/`transfer_liveness` in sender.rs): pause after max(1 s, 4 RTT)
+  without feedback, fail after `feedback_timeout` without feedback or with sent data still
+  unreported (`unreported_since`, set by the first packet after `highest_pn` last advanced, so
+  time with nothing to send never counts). Tail-loss timeouts back off via `timeout_rounds`.
+  The rate controller must not age out bandwidth samples while app-limited.
+* `LossDispersion` only learns from bulk blocks (`!tail`, before any top-up, `observed` once):
+  tail blocks carry margins, so their losses would look censored. It assumes bulk budgets
+  carry no margin beyond the loss compensation; raising `budget_sigma` or
+  `initial_extra_symbols` biases it low.
+* Outage tests: `client.emulated_path()` and `Link::set_blackout`; start outages with
+  `wait_for_data` (not a fixed sleep: encoding the first blocks can take seconds in test
+  builds) and use small blocks (`outage_options`).
 * Sender: every block in the `sendable` set holds an encoder; `encoded`, `encoding`,
   `preparing_new` and `unstarted` counters must stay consistent with the slots (see
   `release_slot`, `install_prepared`, `emit`).
 * Network emulation (`netem.rs`) must stay client-side and opt-in (`ClientConfig::impairment`);
   its delay lines are unbounded without a bottleneck queue limit.
+* The `insecure-bench` feature (switches in `crypto/insecure.rs`, checked only in
+  `KeyRing::seal/open` and `SymbolOrder::esi/fill`) must stay off by default and only be set
+  by `transport bench`. Without the feature the switches are `const false`. Its checks live in
+  `tests/insecure_bench.rs` (own process: the switches are global), run with
+  `cargo test -p transport --features insecure-bench --test insecure_bench`.
 
 ## Testing aids
 
@@ -105,6 +136,59 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * `netem::Link::with_seed` gives deterministic link decisions for unit tests.
 * `transport::tls::generate_pki` creates throw-away CAs and certificates.
 * `random:<seed>:<size>` objects are verified block by block by the client.
+
+## Measured trade-offs
+
+Interleaved comparisons (configurations alternated run by run), 256 MiB `random:` objects,
+warm transfers for goodput. Single runs vary by about ±10%, so goodput differences below that
+are noise; tail misses and "beyond K" are robust. Details and more scenarios: `doc/design.md`
+("Waste and waiting investigation", "Tail misses versus overhead"). A *tail miss* is a transfer
+in which a block sent in the last round trip needed a top-up (one extra round trip).
+
+Tail miss target (`--tail-miss-probability`), 100 ms RTT, independent loss, 24 transfers each:
+
+| Setting | 2% loss: misses / beyond K / goodput | 10% loss: misses / beyond K / goodput |
+|---|---|---|
+| no tail margin | 24/24 / 0.26% / 2.36 Gbit/s | 24/24 / 0.47% / 2.10 Gbit/s |
+| 0.2 | 4/24 / 0.69% / 2.64 | 5/24 / 1.45% / 2.21 |
+| 0.05 | 2/24 / 0.76% / 2.66 | 2/24 / 1.46% / 2.40 |
+| 0.01 | 1/24 / 0.80% / 2.71 | 0/24 / 1.78% / 2.21 |
+| **0.001 (default)** | 0/24 / 0.98% / 2.75 | 0/24 / 2.12% / 2.46 |
+
+Without tail margins every transfer pays the extra round trip (14–15% less goodput). Between
+0.2 and 0.001 the goodput difference is within noise (one later check had 0.001 5% lower);
+0.001 buys predictability for +0.3 (2% loss) to +0.7 (10% loss) points of symbols.
+
+1 ms outages, 2% average loss, 50 ms RTT, 20 transfers each:
+
+| Setting | Misses | Beyond K | Goodput |
+|---|---|---|---|
+| binomial margin σ ≈ 4 (`--binomial-tail`) | 17/20 (64/80 pooled) | 1.5–1.9% | 2.87–3.13 |
+| binomial, `--tail-budget-sigma` 8 / 12 / 16 | 16 / 9 / 7 of 20 | 1.9 / 2.1 / 3.0% | 2.75–2.81 |
+| binomial, `--interleave` 16 / 32 | 16 / 15 of 20 | 1.4 / 1.3% | 2.85 / 2.50 |
+| **dispersion-scaled, cap 10% (default)** | 25/80 pooled | 3.0–3.5% | 2.89–3.13 |
+| dispersion-scaled, cap 25% | 5/20 | 4.5% | 2.95 |
+| dispersion-scaled, miss target 0.05 | 6/20 | 3.4% | 2.75 |
+| dispersion + balanced drain (removed) | 6/20 | 3.9% | 2.98 |
+
+Dispersion scaling leaves independent loss unchanged (factor 1.00; 2% loss: 0/20 misses,
+0.90 → 0.95% beyond K) and adds little under ±5 ms jitter (factor ~1.5, 0.60 → 0.62%).
+
+Bulk budgets (`--bulk-loss-factor`, earlier round): factor 0 halves waste under 1 ms outages
+(1.56 → 0.66% beyond K, same goodput) but costs ~5% goodput under independent loss, so the
+default stays 1.
+
+Data-channel protection (`scripts/bench-crypto.ps1`, AES-256-GCM): full protection costs
+17–18% of goodput without loss (loopback 3.69 vs 4.43 Gbit/s unprotected; 50 ms RTT 3.47 vs
+4.22) and ~10% at 10% loss (3.01 vs 3.33). AEAD alone 5–13%, permutation alone 2.5–10%.
+Microbenchmarks: seal/open 242–295 ns per 1397-byte packet, permutation 40 ns per ESI; the
+permutation's end-to-end effect exceeds its compute cost (unexplained, see `doc/design.md`).
+
+Liveness: without the feedback-silence pause, an uplink outage let the server send 4487
+datagrams in 0.5 s at 100 Mbit/s (its whole window would have followed); with it, fewer than
+the test's limit of 300 (exact count not recorded). The liveness and rate-controller changes
+showed no goodput difference against the previous commit (loopback 3.76 → 3.67, 50 ms RTT
+3.53 → 3.48, 100 ms RTT 2% loss 2.66 → 2.72 Gbit/s).
 
 ## Possible future work
 
@@ -127,10 +211,17 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Burst loss of ~1 ms costs about 1.5% extra symbols with high variance. Explained (not a
   bug): about half the blocks lose nothing in an outage, and their first budgets' loss
   surplus is received beyond K. `--bulk-loss-factor 0` halves it at ~5% goodput cost under
-  independent loss. An adaptive factor (from the measured burstiness of loss, e.g. the variance
-  of per-block shortfalls in feedback) could get both.
-* Tail margins cost 0.5–1.2 points of extra symbols at 100 ms RTT; a smaller tail (rate × RTT
-  estimate is the pacing rate, which overestimates the delivery rate under loss) would cut it.
+  independent loss. An adaptive factor could get both: `LossDispersion::factor()` already
+  measures the burstiness (1 for independent loss, 60–100 under 1 ms outages).
+* Tail margins scale with the measured loss dispersion (`server/dispersion.rs`): under 1 ms
+  outages ~30% of transfers still take a top-up round trip (was ~80%), for ~+1.5 points of
+  extra symbols. The rest are outages longer than the capped margin covers. A balanced drain
+  of the last blocks was tried and had no effect. Ideas: a smaller tail (rate × RTT uses the
+  pacing rate, which overestimates the delivery rate under loss), or proactive repair symbols
+  during the final round trip, when the link is otherwise idle.
+* Diagnostics for tails: sender debug statistics include `tail_top_ups`, `tail_sigma`,
+  `loss_dispersion`, `dispersion_blocks`; trace logs `tail block topped up` (need, timeout or
+  not) and `first budget reported` (the dispersion observations).
 * Small objects are round-trip bound (8 MiB at 100 ms RTT: 0.3–0.5 Gbit/s); sending the first
   data with or before `Accept` already happens, so the remaining cost is the tail round trip
   and rate-controller startup.

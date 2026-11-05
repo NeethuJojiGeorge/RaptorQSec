@@ -30,5 +30,16 @@ socket2 = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Media"] }
 
+[features]
+# Benchmark-only switches that disable the packet AEAD and/or the ESI permutation
+# (`transport bench --insecure-no-aead --insecure-no-permutation`). Never enable in builds that
+# carry real traffic; see src/crypto/insecure.rs.
+insecure-bench = []
+
 [dev-dependencies]
 tempfile = "3"
+criterion = "0.5"
+
+[[bench]]
+name = "crypto"
+harness = false

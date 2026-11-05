@@ -25,6 +25,7 @@ use rand::{Rng, SeedableRng};
 use raptorq::SourceBlockEncoder;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::dispersion::LossDispersion;
 use crate::crypto::{Direction, FeistelPrp, KeyRing, SessionSecrets, SymbolOrder, TAG_LEN};
 use crate::layout::BlockLayout;
 use crate::object::ObjectSource;
@@ -41,6 +42,14 @@ const MIN_TAIL_TIMEOUT: Duration = Duration::from_millis(50);
 /// Minimum time without progress of the receiver's `highest_pn` before tail-loss timeouts
 /// may fire.
 const RECEIVER_STALL: Duration = Duration::from_millis(20);
+/// Consecutive tail-loss timeouts without progress of the receiver double the timeout, up to
+/// this many times (as TCP backs off its retransmission timeout).
+const MAX_TIMEOUT_BACKOFF: u32 = 4;
+/// A transfer without any feedback for `max(this, 4 RTT)` stops sending until feedback
+/// arrives again (feedback normally arrives every 10 ms).
+const MIN_FEEDBACK_PAUSE: Duration = Duration::from_secs(1);
+/// Interval of the liveness checks of `check_liveness`.
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// Per-`Stats` decay of the reordering estimate (half-life ≈ 35 messages ≈ 350 ms).
 const REORDER_DECAY: f64 = 0.98;
 /// Safety factor applied to the reordering estimate.
@@ -78,9 +87,18 @@ pub struct SenderConfig {
     /// Target probability that any block of a transfer's tail falls short and delays
     /// completion by a round trip; sets the tail margin (at least `tail_budget_sigma`).
     pub tail_miss_probability: f64,
+    /// Scale tail margins by the measured spread of per-block losses relative to independent
+    /// loss (see `dispersion.rs`), so bursty loss gets proportionally larger margins.
+    pub tail_dispersion: bool,
+    /// Upper bound of the tail margin added by `tail_dispersion`, as a fraction of the block's
+    /// source symbols beyond the loss-compensated budget (the binomial margin is never cut).
+    pub tail_max_margin: f64,
     /// Most data packets of a transfer sent before the receiver's first feedback for it. Each
     /// session uses the smaller of this and the client's advertised `early_packets`.
     pub pre_feedback_packets: u64,
+    /// A transfer fails when the client has sent no feedback for it for this long, or when
+    /// its feedback has shown no new data arriving for this long while the sender sends.
+    pub feedback_timeout: Duration,
 }
 
 impl Default for SenderConfig {
@@ -100,8 +118,11 @@ impl Default for SenderConfig {
             budget_sigma: 0.0,
             tail_budget_sigma: 2.0,
             bulk_loss_factor: 1.0,
-            tail_miss_probability: 0.2,
+            tail_miss_probability: 0.001,
+            tail_dispersion: true,
+            tail_max_margin: 0.1,
             pre_feedback_packets: u64::from(DEFAULT_EARLY_PACKETS),
+            feedback_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -199,6 +220,8 @@ struct ActiveBlock {
     top_ups: u32,
     /// The block is among the last of its transfer and uses the tail margins.
     tail: bool,
+    /// The losses of the block's first budget have been recorded in `dispersion`.
+    observed: bool,
     last_pn: u64,
     last_send: Instant,
     /// Order in which the block entered the window; older blocks are sent first.
@@ -237,13 +260,23 @@ struct TransferState {
     /// Sequence number of the newest feedback processed (0: the receiver has not confirmed
     /// the transfer yet, so sending is limited to `pre_feedback_packets`).
     feedback_sequence: u64,
-    /// Sending is paused until the first feedback arrives.
+    /// Sending is paused until the next new feedback arrives (none received yet beyond the
+    /// pre-feedback limit, or none for a while).
     paused: bool,
-    /// Margin of tail budgets and tail top-ups (see `tail_sigma`).
+    /// Binomial margin of tail budgets and tail top-ups (see `tail_sigma`), and the factor
+    /// scaling it for the measured loss spread (see `tail_budget`).
     tail_sigma: f64,
+    tail_spread: f64,
     /// Highest `highest_pn` reported by feedback, and when it last increased.
     highest_seen: u64,
     highest_advanced: Instant,
+    /// When any feedback for the transfer last arrived (or the transfer started).
+    last_heard: Instant,
+    /// When the first packet was sent after feedback last showed `highest_pn` advancing
+    /// (`None` if none was sent since): data the receiver has not reported since then.
+    unreported_since: Option<Instant>,
+    /// Consecutive tail-loss timeout rounds without progress of `highest_pn`.
+    timeout_rounds: u32,
     started: Instant,
     counters: TransferCounters,
     packets_sent: u64,
@@ -269,6 +302,49 @@ impl TransferState {
         self.completed_count += 1;
         true
     }
+}
+
+/// Time after a waiting block's last packet before it is topped up although feedback does not
+/// cover that packet yet (the packet and everything after it may have been lost), doubled for
+/// every consecutive timeout round without progress of the receiver.
+fn tail_loss_timeout(rtt: Duration, timeout_rounds: u32) -> Duration {
+    let base = (rtt * 2 + Duration::from_millis(20)).max(MIN_TAIL_TIMEOUT);
+    base * (1u32 << timeout_rounds.min(MAX_TIMEOUT_BACKOFF))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Liveness {
+    Alive,
+    /// No feedback for a while: stop sending until feedback arrives again.
+    Silent,
+    /// Unresponsive for `feedback_timeout`: give up the transfer.
+    Dead(&'static str),
+}
+
+/// Judges a transfer from when its feedback last arrived and since when it has sent data the
+/// feedback does not report. Feedback normally arrives every 10 ms, so single lost snapshots
+/// are irrelevant; a pause only follows `max(1 s, 4 RTT)` of silence. Unreported data does not
+/// pause the sender (tail-loss timeouts back off instead), but the transfer fails once data
+/// sent `timeout` ago is still unreported: the data path is broken while the control channel
+/// works. Time without anything to send (e.g. a slow object source) does not count.
+fn transfer_liveness(
+    now: Instant,
+    last_heard: Instant,
+    unreported_since: Option<Instant>,
+    rtt: Duration,
+    timeout: Duration,
+) -> Liveness {
+    let silence = now.saturating_duration_since(last_heard);
+    if silence > timeout {
+        return Liveness::Dead("no feedback from the client");
+    }
+    if unreported_since.is_some_and(|since| now.saturating_duration_since(since) > timeout) {
+        return Liveness::Dead("no data arriving at the client");
+    }
+    if silence > (rtt * 4).max(MIN_FEEDBACK_PAUSE).min(timeout) {
+        return Liveness::Silent;
+    }
+    Liveness::Alive
 }
 
 /// Extra time beyond the RTT before feedback reflects a block (feedback interval, decoding).
@@ -302,6 +378,27 @@ fn tail_sigma(tail_blocks: u64, miss_probability: f64, min_sigma: f64) -> f64 {
     high.max(min_sigma)
 }
 
+/// Budget of a tail block or tail top-up: `sigma` standard deviations of binomial loss scaled
+/// by `spread` (the measured loss spread relative to binomial). The scaling adds a margin of at
+/// most `max_margin × source_symbols` symbols beyond the loss-compensated budget; the binomial
+/// margin itself is never cut.
+fn tail_budget(
+    need: u32,
+    source_symbols: u32,
+    extra: u32,
+    loss: f64,
+    sigma: f64,
+    spread: f64,
+    max_margin: f64,
+) -> u64 {
+    let binomial = symbol_budget(need, extra, loss, sigma);
+    let cap = binomial.max(
+        symbol_budget(need, extra, loss, 0.0)
+            + (max_margin.max(0.0) * f64::from(source_symbols)).ceil() as u64,
+    );
+    symbol_budget(need, extra, loss, sigma * spread.max(1.0)).min(cap)
+}
+
 /// Number of symbols to send so that, with loss probability `loss`, at least `need + extra`
 /// arrive with a margin of `sigma` standard deviations.
 fn symbol_budget(need: u32, extra: u32, loss: f64, sigma: f64) -> u64 {
@@ -328,6 +425,7 @@ struct SessionSender {
     /// Blocks with remaining budget, ordered by admission.
     sendable: BTreeSet<(u64, usize)>,
     next_admission: u64,
+    next_liveness_check: Instant,
     /// Blocks holding an encoder.
     encoded: usize,
     /// Encoders being built (new blocks and rebuilds).
@@ -343,6 +441,8 @@ struct SessionSender {
     rtt: Duration,
     /// Decaying maximum of the receiver-reported reordering distance, in packets.
     reorder_packets: f64,
+    /// Spread of per-block losses relative to binomial, over the session's bulk blocks.
+    dispersion: LossDispersion,
     rng: StdRng,
     batch: Vec<u8>,
     batch_len: usize,
@@ -384,6 +484,7 @@ impl SessionSender {
             free_slots: Vec::new(),
             sendable: BTreeSet::new(),
             next_admission: 0,
+            next_liveness_check: now,
             encoded: 0,
             encoding: 0,
             preparing_new: 0,
@@ -392,6 +493,7 @@ impl SessionSender {
             pacer: Pacer::new(now),
             rtt: Duration::from_millis(100),
             reorder_packets: 0.0,
+            dispersion: LossDispersion::new(),
             rng: StdRng::from_os_rng(),
             batch: vec![0u8; MAX_SEND_BATCH_BYTES.max(usize::from(u16::MAX))],
             batch_len: 0,
@@ -408,6 +510,7 @@ impl SessionSender {
             if !self.drain_channels() {
                 break;
             }
+            self.check_liveness();
             self.schedule_preparation();
 
             if self.peer.is_none() || self.sendable.is_empty() {
@@ -518,6 +621,65 @@ impl SessionSender {
         }
     }
 
+    /// Pauses transfers whose client has gone quiet and fails those that stayed unresponsive
+    /// for `feedback_timeout` (see [`transfer_liveness`]).
+    fn check_liveness(&mut self) {
+        let now = Instant::now();
+        if now < self.next_liveness_check {
+            return;
+        }
+        self.next_liveness_check = now + LIVENESS_CHECK_INTERVAL;
+        let mut silent = Vec::new();
+        let mut dead = Vec::new();
+        for (&transfer_id, transfer) in &self.transfers {
+            match transfer_liveness(
+                now,
+                transfer.last_heard,
+                transfer.unreported_since,
+                self.rtt,
+                self.config.feedback_timeout,
+            ) {
+                Liveness::Alive => {}
+                Liveness::Silent => {
+                    if !transfer.paused {
+                        silent.push(transfer_id);
+                    }
+                }
+                Liveness::Dead(reason) => dead.push((transfer_id, reason)),
+            }
+        }
+        for transfer_id in silent {
+            tracing::debug!(
+                transfer_id,
+                silent_ms = now
+                    .duration_since(self.transfers[&transfer_id].last_heard)
+                    .as_millis() as u64,
+                "no feedback, pausing"
+            );
+            self.pause_transfer(transfer_id);
+        }
+        for (transfer_id, reason) in dead {
+            let message = format!("{reason} for {:?}", self.config.feedback_timeout);
+            tracing::warn!(transfer_id, "{message}, giving up");
+            if let Some(state) = self.remove_transfer(transfer_id) {
+                self.log_completion(transfer_id, &state);
+                let _ = state.events.send(TransferEvent::Failed { message });
+            }
+        }
+    }
+
+    /// Stops sending a transfer until its next new feedback (see `on_feedback`).
+    fn pause_transfer(&mut self, transfer_id: u32) {
+        let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        transfer.paused = true;
+        let slots: Vec<usize> = transfer.slots.values().copied().collect();
+        for slot in slots {
+            self.remove_sendable(slot);
+        }
+    }
+
     fn add_transfer(&mut self, transfer: NewTransfer) {
         let layout = transfer.layout;
         if layout.num_blocks == 0 {
@@ -543,8 +705,12 @@ impl SessionSender {
                 feedback_sequence: 0,
                 paused: false,
                 tail_sigma: self.config.tail_budget_sigma,
+                tail_spread: 1.0,
                 highest_seen: 0,
                 highest_advanced: Instant::now(),
+                last_heard: Instant::now(),
+                unreported_since: None,
+                timeout_rounds: 0,
                 started: Instant::now(),
                 counters: TransferCounters {
                     session_idle_at_start: self.counters.idle,
@@ -733,25 +899,34 @@ impl SessionSender {
         );
         let tail = transfer.in_tail()
             || u64::from(prepared.block_id) + tail_blocks >= u64::from(transfer.layout.num_blocks);
+        transfer.tail_spread = if self.config.tail_dispersion {
+            self.dispersion.factor().sqrt()
+        } else {
+            1.0
+        };
         transfer.tail_sigma = tail_sigma(
             tail_blocks.min(u64::from(transfer.layout.num_blocks)),
             self.config.tail_miss_probability,
             self.config.tail_budget_sigma,
         );
-        let (sigma, loss) = if tail {
-            (transfer.tail_sigma, self.rate.loss_estimate())
+        let budget = if tail {
+            tail_budget(
+                source_symbols,
+                source_symbols,
+                self.config.initial_extra_symbols,
+                self.rate.loss_estimate(),
+                transfer.tail_sigma,
+                transfer.tail_spread,
+                self.config.tail_max_margin,
+            )
         } else {
-            (
-                self.config.budget_sigma,
+            symbol_budget(
+                source_symbols,
+                self.config.initial_extra_symbols,
                 self.rate.loss_estimate() * self.config.bulk_loss_factor,
+                self.config.budget_sigma,
             )
         };
-        let budget = symbol_budget(
-            source_symbols,
-            self.config.initial_extra_symbols,
-            loss,
-            sigma,
-        );
         let block = ActiveBlock {
             transfer_id: prepared.transfer_id,
             block_id: prepared.block_id,
@@ -764,6 +939,7 @@ impl SessionSender {
             initial_budget: budget,
             top_ups: 0,
             tail,
+            observed: false,
             last_pn: 0,
             last_send: Instant::now(),
             admission: self.next_admission,
@@ -846,6 +1022,7 @@ impl SessionSender {
         let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
             return;
         };
+        transfer.last_heard = Instant::now();
         // Datagrams may arrive reordered or duplicated: only act on newer snapshots.
         if feedback.sequence <= transfer.feedback_sequence {
             return;
@@ -854,13 +1031,15 @@ impl SessionSender {
         if feedback.highest_pn > transfer.highest_seen {
             transfer.highest_seen = feedback.highest_pn;
             transfer.highest_advanced = Instant::now();
+            transfer.unreported_since = None;
+            transfer.timeout_rounds = 0;
         }
         if transfer.paused {
             transfer.paused = false;
             tracing::debug!(
                 transfer_id,
                 after_ms = transfer.started.elapsed().as_millis() as u64,
-                "first feedback, resuming"
+                "feedback received, resuming"
             );
             let slots: Vec<usize> = transfer.slots.values().copied().collect();
             for slot in slots {
@@ -897,6 +1076,9 @@ impl SessionSender {
             }
             if let Some(slot) = transfer.slots.remove(&block_id) {
                 if let Some(block) = self.blocks[slot].as_ref() {
+                    if !block.tail && !block.observed && block.top_ups == 0 {
+                        self.dispersion.observe_decoded(self.rate.loss_estimate());
+                    }
                     tracing::trace!(
                         transfer_id,
                         block = block_id,
@@ -924,7 +1106,7 @@ impl SessionSender {
             return;
         };
         let now = Instant::now();
-        let tail_timeout = (self.rtt * 2 + Duration::from_millis(20)).max(MIN_TAIL_TIMEOUT);
+        let tail_timeout = tail_loss_timeout(self.rtt, transfer.timeout_rounds);
         // The timeout recovers blocks whose last packets were lost when nothing sent later
         // arrives to cover them. A receiver whose `highest_pn` still advances is merely behind
         // (busy, or reordering): its snapshot undercounts symbols that are about to be
@@ -935,40 +1117,77 @@ impl SessionSender {
         // trust the receiver's count once feedback is this many packets past the block's last.
         let reorder_packets = self.reorder_packets.max(feedback.reorder_distance as f64);
         let reorder_margin = (reorder_packets * REORDER_MARGIN).ceil() as u64;
-        let needs: HashMap<u32, u32> = feedback
+        let progress: HashMap<u32, (u32, u32)> = feedback
             .progress
             .iter()
-            .map(|progress| (progress.block, progress.need))
+            .map(|progress| (progress.block, (progress.need, progress.received)))
             .collect();
         let mut top_ups = Vec::new();
+        let mut observations = Vec::new();
         for (&block_id, &slot) in &transfer.slots {
             let block = self.blocks[slot].as_ref().expect("active slot");
             let waiting = block.sequence >= block.budget;
-            let accounted = block.last_pn.saturating_add(reorder_margin) <= feedback.highest_pn
+            let reported = block.last_pn.saturating_add(reorder_margin) <= feedback.highest_pn;
+            let (need, received) = progress
+                .get(&block_id)
+                .copied()
+                .unwrap_or((block.source_symbols, 0));
+            if waiting && reported && !block.tail && !block.observed && block.top_ups == 0 {
+                // Every symbol of the first budget has arrived or is lost.
+                observations.push((slot, block.sequence, u64::from(received)));
+            }
+            let accounted = reported
                 || (receiver_stalled && now.duration_since(block.last_send) > tail_timeout);
-            if waiting && accounted {
-                let need = needs
-                    .get(&block_id)
-                    .copied()
-                    .unwrap_or(block.source_symbols);
-                if need > 0 {
-                    let by_timeout =
-                        block.last_pn.saturating_add(reorder_margin) > feedback.highest_pn;
-                    top_ups.push((slot, need, by_timeout));
-                }
+            if waiting && accounted && need > 0 {
+                top_ups.push((slot, need, !reported));
             }
         }
         let loss = self.rate.loss_estimate();
+        for (slot, sent, received) in observations {
+            tracing::trace!(transfer_id, sent, received, loss, "first budget reported");
+            self.dispersion.observe(sent, received, loss);
+            if let Some(block) = self.blocks[slot].as_mut() {
+                block.observed = true;
+            }
+        }
         let transfer_in_tail = transfer.in_tail();
-        let transfer_tail_sigma = transfer.tail_sigma;
+        let (transfer_tail_sigma, transfer_tail_spread) =
+            (transfer.tail_sigma, transfer.tail_spread);
+        if top_ups.iter().any(|&(_, _, by_timeout)| by_timeout)
+            && let Some(transfer) = self.transfers.get_mut(&transfer_id)
+        {
+            // Reset once the receiver's `highest_pn` advances again (see above).
+            transfer.timeout_rounds = (transfer.timeout_rounds + 1).min(MAX_TIMEOUT_BACKOFF);
+        }
         for (slot, need, by_timeout) in top_ups {
             let block = self.blocks[slot].as_mut().expect("active slot");
-            let sigma = if block.tail || transfer_in_tail {
-                transfer_tail_sigma
+            let in_tail = block.tail || transfer_in_tail;
+            let extra = if in_tail {
+                tail_budget(
+                    need,
+                    block.source_symbols,
+                    1,
+                    loss,
+                    transfer_tail_sigma,
+                    transfer_tail_spread,
+                    self.config.tail_max_margin,
+                )
             } else {
-                self.config.budget_sigma
+                symbol_budget(need, 1, loss, self.config.budget_sigma)
             };
-            let extra = symbol_budget(need, 1, loss, sigma);
+            let first_tail_top_up = in_tail && block.top_ups == 0;
+            if first_tail_top_up {
+                tracing::trace!(
+                    transfer_id,
+                    block = block.block_id,
+                    initial_budget = block.initial_budget,
+                    source_symbols = block.source_symbols,
+                    need,
+                    by_timeout,
+                    tail = block.tail,
+                    "tail block topped up"
+                );
+            }
             block.budget = block.sequence + extra;
             block.top_ups += 1;
             if block.encoder.is_some() {
@@ -982,6 +1201,8 @@ impl SessionSender {
                 transfer.counters.top_ups += 1;
                 transfer.counters.timeout_top_ups += u32::from(by_timeout);
                 transfer.counters.top_up_symbols += extra;
+                transfer.counters.tail_top_ups += u32::from(in_tail);
+                transfer.counters.tail_blocks_topped_up += u32::from(first_tail_top_up);
             }
         }
     }
@@ -998,6 +1219,11 @@ impl SessionSender {
             top_ups = counters.top_ups,
             timeout_top_ups = counters.timeout_top_ups,
             top_up_symbols = counters.top_up_symbols,
+            tail_top_ups = counters.tail_top_ups,
+            tail_blocks_topped_up = counters.tail_blocks_topped_up,
+            tail_sigma = format_args!("{:.2}", state.tail_sigma * state.tail_spread),
+            loss_dispersion = format_args!("{:.2}", self.dispersion.factor()),
+            dispersion_blocks = self.dispersion.observations(),
             idle_ms = (self
                 .counters
                 .idle
@@ -1039,6 +1265,10 @@ struct TransferCounters {
     top_ups: u32,
     timeout_top_ups: u32,
     top_up_symbols: u64,
+    /// Top-ups of tail blocks (each delays completion by about a round trip unless it
+    /// overlaps with another one), and the number of distinct tail blocks topped up.
+    tail_top_ups: u32,
+    tail_blocks_topped_up: u32,
     session_idle_at_start: Duration,
     session_idle_tail_at_start: Duration,
     session_paced_at_start: Duration,
@@ -1097,13 +1327,13 @@ impl SessionSender {
         let mut pause = false;
         if let Some(transfer) = self.transfers.get_mut(&transfer_id) {
             transfer.packets_sent += 1;
+            transfer.unreported_since.get_or_insert(now);
             if transfer.feedback_sequence == 0
                 && transfer.packets_sent >= self.config.pre_feedback_packets
                 && !transfer.paused
             {
                 // The receiver has not confirmed the transfer (e.g. `Accept` was delayed by
                 // loss); more data could overflow its buffer for unregistered transfers.
-                transfer.paused = true;
                 tracing::debug!(
                     transfer_id,
                     packets_sent = transfer.packets_sent,
@@ -1117,14 +1347,7 @@ impl SessionSender {
             self.remove_sendable(slot);
         }
         if pause {
-            let slots: Vec<usize> = self.transfers[&transfer_id]
-                .slots
-                .values()
-                .copied()
-                .collect();
-            for slot in slots {
-                self.remove_sendable(slot);
-            }
+            self.pause_transfer(transfer_id);
         }
         if self.batch_count >= self.socket.max_segments()
             || self.batch_len + packet_len > MAX_SEND_BATCH_BYTES
@@ -1183,6 +1406,87 @@ mod tests {
         let blocks = tail_block_count(3.2e9, Duration::from_millis(100), 1_384_448, 8);
         assert_eq!(blocks, 35 + 8);
         assert_eq!(tail_block_count(0.0, Duration::ZERO, 1, 0), 1);
+    }
+
+    #[test]
+    fn tail_budget_caps_only_the_dispersion_margin() {
+        // 2% loss, K = 1024: binomial margin at sigma 4 is ~19 symbols.
+        let binomial = symbol_budget(1024, 0, 0.02, 4.0);
+        assert_eq!(tail_budget(1024, 1024, 0, 0.02, 4.0, 1.0, 0.1), binomial);
+        // Spread 8 asks for ~148 symbols of margin; the cap allows 103 (0.1 x 1024, rounded up).
+        let base = symbol_budget(1024, 0, 0.02, 0.0);
+        assert_eq!(tail_budget(1024, 1024, 0, 0.02, 4.0, 8.0, 0.1), base + 103);
+        assert!(symbol_budget(1024, 0, 0.02, 32.0) > base + 103);
+        // At 40% loss the binomial margin alone (~135 symbols) exceeds the cap and is kept.
+        let high = symbol_budget(1024, 0, 0.4, 4.0);
+        assert!(high > symbol_budget(1024, 0, 0.4, 0.0) + 103);
+        assert_eq!(tail_budget(1024, 1024, 0, 0.4, 4.0, 8.0, 0.1), high);
+        // Top-ups: the cap is relative to the block, not to the shortfall.
+        assert_eq!(
+            tail_budget(20, 1024, 1, 0.02, 4.0, 8.0, 0.1),
+            symbol_budget(20, 1, 0.02, 32.0)
+        );
+    }
+
+    #[test]
+    fn tail_loss_timeout_backs_off() {
+        let rtt = Duration::from_millis(100);
+        assert_eq!(tail_loss_timeout(rtt, 0), Duration::from_millis(220));
+        assert_eq!(tail_loss_timeout(rtt, 1), Duration::from_millis(440));
+        assert_eq!(tail_loss_timeout(rtt, 4), Duration::from_millis(3520));
+        assert_eq!(tail_loss_timeout(rtt, 10), Duration::from_millis(3520));
+        assert_eq!(tail_loss_timeout(Duration::ZERO, 0), MIN_TAIL_TIMEOUT);
+    }
+
+    #[test]
+    fn liveness_tolerates_short_silence_and_detects_dead_clients() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let rtt = Duration::from_millis(100);
+        let timeout = Duration::from_secs(10);
+        let sent = Some(start);
+        // Lost snapshots for up to a second are tolerated.
+        assert_eq!(
+            transfer_liveness(at(900), start, sent, rtt, timeout),
+            Liveness::Alive
+        );
+        // Longer silence pauses sending; on long paths only after 4 RTT.
+        assert_eq!(
+            transfer_liveness(at(1100), start, sent, rtt, timeout),
+            Liveness::Silent
+        );
+        assert_eq!(
+            transfer_liveness(at(1100), start, sent, Duration::from_millis(400), timeout),
+            Liveness::Alive
+        );
+        // Silence for the whole timeout gives up.
+        assert_eq!(
+            transfer_liveness(at(10_100), start, None, rtt, timeout),
+            Liveness::Dead("no feedback from the client")
+        );
+        // So does data unreported for the whole timeout although feedback keeps arriving...
+        assert_eq!(
+            transfer_liveness(at(10_100), at(10_090), sent, rtt, timeout),
+            Liveness::Dead("no data arriving at the client")
+        );
+        // ...but not a sender that had nothing to send.
+        assert_eq!(
+            transfer_liveness(at(10_100), at(10_090), Some(at(9_000)), rtt, timeout),
+            Liveness::Alive
+        );
+        assert_eq!(
+            transfer_liveness(at(10_100), at(10_090), None, rtt, timeout),
+            Liveness::Alive
+        );
+        // A timeout below the pause threshold applies directly.
+        assert_eq!(
+            transfer_liveness(at(400), start, sent, rtt, Duration::from_millis(500)),
+            Liveness::Alive
+        );
+        assert_eq!(
+            transfer_liveness(at(600), start, sent, rtt, Duration::from_millis(500)),
+            Liveness::Dead("no feedback from the client")
+        );
     }
 
     #[test]

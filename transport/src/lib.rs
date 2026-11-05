@@ -23,7 +23,7 @@ pub mod wire;
 
 pub use client::{Client, ClientConfig, FetchOptions, FetchReport, Output, Verification};
 pub use crypto::AeadAlgorithm;
-pub use netem::{BurstLength, Impairment, JitterDistribution, LinkProfile};
+pub use netem::{BurstLength, EmulatedPath, Impairment, JitterDistribution, LinkProfile};
 pub use object::{ObjectId, ObjectStore};
 pub use rate::RateConfig;
 pub use server::{Server, ServerConfig, ShutdownHandle};

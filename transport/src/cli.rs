@@ -111,6 +111,19 @@ struct SenderTuning {
     /// tail margin, at least --tail-budget-sigma).
     #[arg(long, default_value_t = SenderConfig::default().tail_miss_probability)]
     tail_miss_probability: f64,
+    /// Size tail margins for independent (binomial) loss only, instead of scaling them by
+    /// the measured spread of per-block losses (larger under bursty loss).
+    #[arg(long)]
+    binomial_tail: bool,
+    /// Largest tail margin added for bursty loss, as a fraction of a block's source symbols
+    /// (the margin for independent loss is never cut).
+    #[arg(long, default_value_t = SenderConfig::default().tail_max_margin)]
+    tail_max_margin: f64,
+    /// Give up a transfer when the client sends no feedback for this long, or its feedback
+    /// shows no data arriving for this long (sending pauses after max(1s, 4 RTT) without
+    /// feedback).
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    feedback_timeout: Duration,
     /// Feistel rounds of the ESI permutation (even, at least 4).
     #[arg(long, default_value_t = DEFAULT_ROUNDS)]
     prp_rounds: u8,
@@ -155,6 +168,9 @@ impl SenderTuning {
         config.sender.tail_budget_sigma = self.tail_budget_sigma;
         config.sender.bulk_loss_factor = self.bulk_loss_factor;
         config.sender.tail_miss_probability = self.tail_miss_probability;
+        config.sender.tail_dispersion = !self.binomial_tail;
+        config.sender.tail_max_margin = self.tail_max_margin;
+        config.sender.feedback_timeout = self.feedback_timeout;
         config.sender.prp_rounds = self.prp_rounds;
         config.aead = self.aead.clone();
         config.enable_gso = !self.no_gso;
@@ -247,6 +263,9 @@ struct GetArgs {
     /// sends no more than this before the first feedback of a transfer.
     #[arg(long, default_value_t = DEFAULT_EARLY_PACKETS)]
     early_packets: u32,
+    /// Fail a fetch when no data arrives for this long.
+    #[arg(long, default_value = "30s", value_parser = parse_duration)]
+    stall_timeout: Duration,
     #[command(flatten)]
     netem: NetemArgs,
 }
@@ -329,6 +348,16 @@ struct BenchArgs {
     repeat: u32,
     #[command(flatten)]
     tuning: SenderTuning,
+    /// INSECURE, for measuring its cost: send data packets without the AEAD (clear text, not
+    /// authenticated). Only in builds with the `insecure-bench` feature.
+    #[cfg(feature = "insecure-bench")]
+    #[arg(long)]
+    insecure_no_aead: bool,
+    /// INSECURE, for measuring its cost: send ESIs in natural order instead of the keyed
+    /// permutation. Only in builds with the `insecure-bench` feature.
+    #[cfg(feature = "insecure-bench")]
+    #[arg(long)]
+    insecure_no_permutation: bool,
 }
 
 pub fn main() -> Result<()> {
@@ -440,6 +469,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
     config.max_udp_payload = args.max_udp_payload;
     config.aead = args.aead.clone();
     config.early_packets = args.early_packets.max(1);
+    config.stall_timeout = args.stall_timeout;
     config.impairment = impairment;
     let client = Client::connect(config).await?;
     let output = match &args.output {
@@ -462,6 +492,21 @@ async fn run_get(args: GetArgs) -> Result<()> {
 
 async fn run_bench(args: BenchArgs) -> Result<()> {
     args.tuning.validate()?;
+    #[cfg(feature = "insecure-bench")]
+    {
+        transport::crypto::insecure::configure(args.insecure_no_aead, args.insecure_no_permutation);
+        if args.insecure_no_aead || args.insecure_no_permutation {
+            println!(
+                "INSECURE benchmark mode: packet AEAD {}, ESI permutation {}",
+                if args.insecure_no_aead { "OFF" } else { "on" },
+                if args.insecure_no_permutation {
+                    "OFF"
+                } else {
+                    "on"
+                },
+            );
+        }
+    }
     let impairment = args.netem.impairment()?;
     let pki = generate_pki(&["localhost".into()], "bench-client")?;
     let mut config = ServerConfig::new(

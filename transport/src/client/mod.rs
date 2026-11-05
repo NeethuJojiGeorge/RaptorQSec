@@ -64,6 +64,10 @@ pub struct ClientConfig {
     /// which sends no more than this before the first feedback of a transfer). About 1.4 KB
     /// each, used only while an `Accept` is delayed.
     pub early_packets: u32,
+    /// A fetch fails when no data for it arrives for this long (the server gives up after
+    /// its own `feedback_timeout`, 10 s by default, and reports an error; this catches a
+    /// server that went silent).
+    pub stall_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -85,6 +89,7 @@ impl ClientConfig {
             bind_timeout: Duration::from_secs(10),
             impairment: None,
             early_packets: DEFAULT_EARLY_PACKETS,
+            stall_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -176,6 +181,7 @@ pub struct Client {
     aead: AeadAlgorithm,
     max_udp_payload: u16,
     feedback_interval: Duration,
+    stall_timeout: Duration,
     rx: Arc<RxShared>,
     session_send: Arc<AsyncMutex<quinn::SendStream>>,
     rx_shutdown: Arc<Notify>,
@@ -385,6 +391,7 @@ impl Client {
             aead: hello.aead,
             max_udp_payload: hello.max_udp_payload,
             feedback_interval: config.feedback_interval,
+            stall_timeout: config.stall_timeout,
             rx,
             session_send,
             rx_shutdown,
@@ -401,6 +408,11 @@ impl Client {
     /// Counters of the emulated (downlink, uplink) directions, if emulation is active.
     pub fn emulation_stats(&self) -> Option<(LinkStats, LinkStats)> {
         self.path.as_ref().map(EmulatedPath::stats)
+    }
+
+    /// The emulated path, if emulation is active (tests change it during transfers).
+    pub fn emulated_path(&self) -> Option<&EmulatedPath> {
+        self.path.as_ref()
     }
 
     pub fn session_id(&self) -> u64 {
@@ -566,8 +578,30 @@ impl Client {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_feedback = Instant::now() - self.feedback_interval;
         let mut sequence = 0u64;
+        let mut stream_fallbacks = 0u64;
+        let mut largest = 0usize;
+        let mut symbols_seen = transfer.symbols_received();
+        let mut last_data = Instant::now();
         loop {
+            let symbols = transfer.symbols_received();
+            if symbols != symbols_seen {
+                symbols_seen = symbols;
+                last_data = Instant::now();
+            } else if last_data.elapsed() > self.stall_timeout && transfer.outcome().is_none() {
+                return Err(anyhow!(
+                    "no data from the server for {:?}",
+                    self.stall_timeout
+                ));
+            }
             if let Some(outcome) = transfer.outcome() {
+                tracing::debug!(
+                    transfer_id = transfer.transfer_id,
+                    snapshots = sequence,
+                    stream_fallbacks,
+                    largest_bytes = largest,
+                    max_datagram = self.connection.max_datagram_size(),
+                    "transfer feedback statistics"
+                );
                 return Ok(outcome);
             }
             tokio::select! {
@@ -578,7 +612,9 @@ impl Client {
                         tokio::time::sleep(MIN_FEEDBACK_GAP - since).await;
                     }
                 }
-                _ = transfer.finished.notified() => continue,
+                // A final snapshot tells the sender at once that every block is decoded
+                // (`Complete` follows on the ordered stream, which can lag under loss).
+                _ = transfer.finished.notified() => {}
                 message = server_messages.recv() => match message {
                     Some(TransferServerMsg::Error { message }) => {
                         transfer.fail(format!("server error: {message}"));
@@ -600,7 +636,11 @@ impl Client {
                 transfer_id: transfer.transfer_id,
                 feedback,
             };
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                largest = largest.max(message.encode().map_or(0, |encoded| encoded.len()));
+            }
             if !try_send_datagram(&self.connection, &message) {
+                stream_fallbacks += 1;
                 let ControlDatagram::Feedback { feedback, .. } = message else {
                     unreachable!("message is feedback");
                 };

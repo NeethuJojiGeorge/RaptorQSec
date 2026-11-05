@@ -266,8 +266,21 @@ impl SymbolOrder {
         ESI_SPACE - self.source_symbols
     }
 
+    /// ESI at sequence number `seq` without the permutation (`insecure-bench` only).
+    fn natural_esi(&self, seq: u64) -> u32 {
+        let k = u64::from(self.source_symbols);
+        if seq < k {
+            seq as u32
+        } else {
+            self.source_symbols + ((seq - k) % u64::from(self.repair_space())) as u32
+        }
+    }
+
     /// ESI transmitted at sequence number `seq`.
     pub fn esi(&self, prp: &FeistelPrp, seq: u64) -> u32 {
+        if super::insecure::permutation_disabled() {
+            return self.natural_esi(seq);
+        }
         let k = u64::from(self.source_symbols);
         if seq < k {
             prp.permute(&self.source, seq as u32)
@@ -279,6 +292,12 @@ impl SymbolOrder {
 
     /// Fills `out` with the ESIs for sequence numbers `seq, seq + 1, ...`.
     pub fn fill(&self, prp: &FeistelPrp, seq: u64, out: &mut [u32]) {
+        if super::insecure::permutation_disabled() {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = self.natural_esi(seq + i as u64);
+            }
+            return;
+        }
         let k = u64::from(self.source_symbols);
         let repair_space = u64::from(self.repair_space());
         let mut i = 0;

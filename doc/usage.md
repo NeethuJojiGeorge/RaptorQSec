@@ -42,7 +42,10 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--extra-symbols` | Symbols beyond K in a block's first budget (default 0) |
 | `--budget-sigma` | Budget safety margin of bulk blocks in standard deviations of the expected losses (default 0) |
 | `--bulk-loss-factor` | Fraction of the estimated loss rate added to bulk blocks' first budgets (default 1; 0 relies on top-ups for all losses) |
-| `--tail-miss-probability`, `--tail-budget-sigma` | Tail blocks (sent in the transfer's last round trip) get a margin chosen so that the chance any of them needs a top-up round trip is at most this probability (default 0.2), and at least `--tail-budget-sigma` standard deviations (default 2) |
+| `--tail-miss-probability`, `--tail-budget-sigma` | Tail blocks (sent in the transfer's last round trip) get a margin chosen so that the chance any of them needs a top-up round trip is at most this probability (default 0.001), and at least `--tail-budget-sigma` standard deviations (default 2) |
+| `--binomial-tail` | Size tail margins for independent loss only. By default they are scaled by the measured spread of per-block losses, which is much larger under bursty loss (outages) |
+| `--tail-max-margin` | Largest tail margin added for bursty loss, as a fraction of a block's source symbols (default 0.1; the margin for independent loss is never cut) |
+| `--feedback-timeout` | Give up a transfer (the client gets an error) after this long without feedback from the client, or with data sent this long ago still unreported by its feedback (default 10s). Sending pauses already after max(1 s, 4 RTT) without feedback and resumes when it returns |
 | `--prp-rounds` | Feistel rounds of the ESI permutation (default 12) |
 | `--aead` | Allowed algorithms (`aes-256-gcm`, `aes-128-gcm`) |
 | `--no-gso` | Disable UDP segmentation offload |
@@ -73,7 +76,8 @@ Without `-o` the object is verified and discarded. Options: `--server-name` (cer
 default: host of `--server`), `--max-rate`, `--block-symbols`, `--max-udp-payload`, `--aead`,
 `--early-packets` (packets buffered while a transfer's `Accept` is delayed, default 65536 ≈
 90 MB worst case; the server sends no more than this before the client's first feedback),
-and the network emulation flags below.
+`--stall-timeout` (fail when no data arrives for this long, default 30s), and the network
+emulation flags below.
 
 Sizes accept binary suffixes (`64K`, `10M`, `1.5G`); rates decimal ones (`500M` = 500 Mbit/s);
 durations `s`, `ms`, `us` (a bare number is milliseconds).
@@ -88,6 +92,27 @@ transport bench --size 1G --repeat 3 [--fixed-rate --max-rate 2G] [--block-symbo
 Runs server and client in one process on loopback with mutual TLS and prints goodput,
 overhead (`packets sent / source symbols − 1`), observed loss and, with emulation, the
 emulator's per-direction counters and the measured RTT.
+
+### Cost of the data-channel protection
+
+Per-operation costs (packet seal/open with AES-128/256-GCM, ESI permutation, and RaptorQ
+encoding/decoding for comparison):
+
+```
+cargo bench -p transport --bench crypto
+```
+
+End to end, a build with the `insecure-bench` feature adds two `bench` flags that switch the
+protection off: `--insecure-no-aead` (packets in clear text, not authenticated) and
+`--insecure-no-permutation` (ESIs in natural order). Build it in its own target directory so
+the normal binary stays untouched, and compare all four combinations interleaved:
+
+```
+cargo build --release -p transport --features insecure-bench --target-dir target\insecure
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-crypto.ps1 [-Rounds 5] [-OnlyList loopback] [-NormalExe target\release\transport.exe]
+```
+
+Never use such a build for real transfers; normal builds do not have the flags.
 
 ## Network emulation (netem-like)
 

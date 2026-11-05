@@ -194,6 +194,26 @@ of packets, which the sender then had to resend as whole blocks. The limit shoul
 round trip at the sending rate: a fixed 16384 packets made every transfer pause for ~50 ms at
 3.4 Gbit/s and 100 ms RTT, waiting for its first feedback.
 
+**Feedback loss and liveness.** A client sends a `Feedback` snapshot for every active transfer
+at least every 10 ms (and on block completion, and once more when all blocks are decoded).
+Snapshots are cumulative, so a lost one is superseded by the next; senders ignore snapshots
+whose `sequence` is not newer than one already processed. Senders must not depend on any
+individual snapshot. The reference sender:
+
+* keeps sending new blocks without feedback, up to its window of blocks in flight, and tops up
+  waiting blocks only from feedback;
+* pauses a transfer after `max(1 s, 4 RTT)` without any feedback for it, and resumes with the
+  next snapshot;
+* fails a transfer (`Error` on the transfer stream) after `feedback_timeout` (default 10 s)
+  without feedback, or when data it sent that long ago is still not covered by the reported
+  `highest_pn` although feedback arrives (the data path is broken while the control channel
+  works). Tail-loss timeout top-ups back off exponentially (×2 per round without progress,
+  up to ×16) in the meantime.
+
+A client fails a fetch when no data for it arrives for `stall_timeout` (default 30 s). Dead
+peers are otherwise detected by QUIC: keepalives every 5 s and an idle timeout of 30 s end the
+session, which stops all of its transfers.
+
 ### Symbol order (normative for senders, informative for receivers)
 
 Receivers use the ESI from the packet and need not know the order. For block `b` of transfer

@@ -7,8 +7,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use transport::tls::{Pki, generate_pki};
 use transport::{
-    BurstLength, Client, ClientConfig, FetchOptions, Impairment, JitterDistribution, LinkProfile,
-    ObjectId, ObjectStore, Output, RateConfig, Server, ServerConfig, ShutdownHandle, Verification,
+    BurstLength, Client, ClientConfig, EmulatedPath, FetchOptions, Impairment, JitterDistribution,
+    LinkProfile, ObjectId, ObjectStore, Output, RateConfig, Server, ServerConfig, ShutdownHandle,
+    Verification,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -534,4 +535,152 @@ async fn sender_honors_the_clients_early_packet_limit() {
         assert_eq!(report.verification, Verification::RandomStream);
     }
     client.close().await;
+}
+
+/// Server at 100 Mbit/s and a client with 5 ms one-way delay, for the outage tests.
+async fn outage_setup(
+    feedback_timeout: Option<Duration>,
+    configure_client: impl FnOnce(&mut ClientConfig),
+) -> (TestServer, Client) {
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.set_rate(RateConfig::fixed(100_000_000));
+        if let Some(timeout) = feedback_timeout {
+            config.sender.feedback_timeout = timeout;
+        }
+    })
+    .await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(5),
+        ..LinkProfile::default()
+    }));
+    configure_client(&mut config);
+    let client = Client::connect(config).await.unwrap();
+    (server, client)
+}
+
+/// 64 MiB, about 5.4 s at 100 Mbit/s.
+const OUTAGE_OBJECT: ObjectId = ObjectId::Random {
+    seed: 7,
+    size: 64 << 20,
+};
+
+/// Waits until data flows (2000 datagrams through the emulated downlink), so outages start
+/// mid-transfer however long the first blocks take to encode on a loaded machine.
+async fn wait_for_data(path: &EmulatedPath) {
+    while path.downlink.lock().unwrap().stats().offered < 2000 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Blocks of 256 symbols: test builds take seconds to compute raptorq's encoding plan for the
+/// default 1024 (once per block size, but by every encoder started before the first finishes).
+/// The window of 128 such blocks still holds ~3.5 s of sending at 100 Mbit/s.
+fn outage_options() -> FetchOptions {
+    FetchOptions {
+        block_symbols: Some(256),
+        ..FetchOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sending_pauses_during_an_uplink_outage_and_resumes() {
+    // Without feedback the sender must stop after about a second instead of sending its whole
+    // window blind, and continue once feedback arrives again.
+    let (_server, client) = outage_setup(None, |_| {}).await;
+    let path = client.emulated_path().unwrap();
+    let control = async {
+        wait_for_data(path).await;
+        path.uplink.lock().unwrap().set_blackout(true);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let before = path.downlink.lock().unwrap().stats().offered;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let during = path.downlink.lock().unwrap().stats().offered - before;
+        path.uplink.lock().unwrap().set_blackout(false);
+        during
+    };
+    let (object, options) = (OUTAGE_OBJECT, outage_options());
+    let (report, sent_while_paused) = tokio::join!(
+        tokio::time::timeout(TIMEOUT, client.fetch(&object, Output::Discard, &options)),
+        control
+    );
+    let report = report.expect("fetch timed out").expect("fetch failed");
+    assert_eq!(report.verification, Verification::RandomStream);
+    // Sending blind for these 0.5 s would be ~4500 data packets at 100 Mbit/s; QUIC
+    // retransmissions and keepalives are a handful.
+    assert!(
+        sent_while_paused < 300,
+        "{sent_while_paused} datagrams sent while feedback was cut off"
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_gives_up_when_feedback_stops() {
+    let (_server, client) = outage_setup(Some(Duration::from_secs(2)), |_| {}).await;
+    let path = client.emulated_path().unwrap();
+    let (object, options) = (OUTAGE_OBJECT, outage_options());
+    let fetch = client.fetch(&object, Output::Discard, &options);
+    let control = async {
+        wait_for_data(path).await;
+        path.uplink.lock().unwrap().set_blackout(true);
+    };
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(20), fetch),
+        control
+    );
+    let error = result.expect("the server did not give up").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no feedback from the client for 2s"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_gives_up_when_no_data_arrives() {
+    // The downlink dies while the client's feedback still arrives, showing no progress: the
+    // server gives up after its timeout and reports it once the downlink works again.
+    let (_server, client) = outage_setup(Some(Duration::from_secs(2)), |_| {}).await;
+    let path = client.emulated_path().unwrap();
+    let (object, options) = (OUTAGE_OBJECT, outage_options());
+    let fetch = client.fetch(&object, Output::Discard, &options);
+    let control = async {
+        wait_for_data(path).await;
+        path.downlink.lock().unwrap().set_blackout(true);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        path.downlink.lock().unwrap().set_blackout(false);
+    };
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(20), fetch),
+        control
+    );
+    let error = result.expect("the server did not give up").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no data arriving at the client for 2s"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_gives_up_when_no_data_arrives() {
+    let (_server, client) = outage_setup(None, |config| {
+        config.stall_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let path = client.emulated_path().unwrap();
+    let (object, options) = (OUTAGE_OBJECT, outage_options());
+    let fetch = client.fetch(&object, Output::Discard, &options);
+    let control = async {
+        wait_for_data(path).await;
+        path.downlink.lock().unwrap().set_blackout(true);
+    };
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), fetch),
+        control
+    );
+    let error = result.expect("the client did not give up").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no data from the server for 1s"),
+        "{error:#}"
+    );
 }
