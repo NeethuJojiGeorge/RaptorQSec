@@ -214,6 +214,9 @@ struct ServerArgs {
     max_random_size: u64,
     #[command(flatten)]
     tuning: SenderTuning,
+    #[cfg(feature = "insecure-bench")]
+    #[command(flatten)]
+    insecure: InsecureArgs,
 }
 
 #[derive(Args)]
@@ -266,8 +269,20 @@ struct GetArgs {
     /// Fail a fetch when no data arrives for this long.
     #[arg(long, default_value = "30s", value_parser = parse_duration)]
     stall_timeout: Duration,
+    /// Fetch the object this many times in one session; fetches after the first run with the
+    /// server's rate controller already adapted to the path (as `bench --repeat`).
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
     #[command(flatten)]
     netem: NetemArgs,
+    /// INSECURE, for measuring its cost: receive data packets without the AEAD. The server
+    /// must run with --insecure-no-aead as well. Only in `insecure-bench` builds.
+    #[cfg(feature = "insecure-bench")]
+    #[arg(
+        long,
+        help_heading = "INSECURE benchmark switches (insecure-bench builds only)"
+    )]
+    insecure_no_aead: bool,
 }
 
 /// Network emulation (netem-like) applied by the client to everything it sends and receives.
@@ -348,16 +363,40 @@ struct BenchArgs {
     repeat: u32,
     #[command(flatten)]
     tuning: SenderTuning,
-    /// INSECURE, for measuring its cost: send data packets without the AEAD (clear text, not
-    /// authenticated). Only in builds with the `insecure-bench` feature.
     #[cfg(feature = "insecure-bench")]
+    #[command(flatten)]
+    insecure: InsecureArgs,
+}
+
+/// Switches that turn off parts of the data-channel protection, to measure what each costs.
+/// Only in builds with the `insecure-bench` feature; never use such builds for real traffic.
+#[cfg(feature = "insecure-bench")]
+#[derive(Args)]
+#[command(next_help_heading = "INSECURE benchmark switches (insecure-bench builds only)")]
+struct InsecureArgs {
+    /// Send and receive data packets without the AEAD (clear text, not authenticated). Both
+    /// ends must agree: otherwise the data channel cannot be established.
     #[arg(long)]
     insecure_no_aead: bool,
-    /// INSECURE, for measuring its cost: send ESIs in natural order instead of the keyed
-    /// permutation. Only in builds with the `insecure-bench` feature.
-    #[cfg(feature = "insecure-bench")]
+    /// Send ESIs in natural order instead of the keyed permutation (sender side only).
     #[arg(long)]
     insecure_no_permutation: bool,
+}
+
+#[cfg(feature = "insecure-bench")]
+impl InsecureArgs {
+    /// Sets the process-wide switches and announces any that are off.
+    fn apply(&self) {
+        transport::crypto::insecure::configure(self.insecure_no_aead, self.insecure_no_permutation);
+        if self.insecure_no_aead || self.insecure_no_permutation {
+            let state = |off: bool| if off { "OFF" } else { "on" };
+            println!(
+                "INSECURE benchmark mode: packet AEAD {}, ESI permutation {}",
+                state(self.insecure_no_aead),
+                state(self.insecure_no_permutation),
+            );
+        }
+    }
 }
 
 pub fn main() -> Result<()> {
@@ -398,6 +437,13 @@ fn gen_certs(args: GenCertsArgs) -> Result<()> {
 
 async fn run_server(args: ServerArgs) -> Result<()> {
     args.tuning.validate()?;
+    #[cfg(feature = "insecure-bench")]
+    {
+        args.insecure.apply();
+        if args.insecure.insecure_no_aead {
+            tracing::warn!("data packets are sent in clear text and not authenticated");
+        }
+    }
     let mut store = ObjectStore::new(args.root.as_deref())?;
     store.set_random(!args.no_random, args.max_random_size);
     store.set_hash_files(!args.no_file_hash);
@@ -464,6 +510,14 @@ async fn client_config(
 }
 
 async fn run_get(args: GetArgs) -> Result<()> {
+    if args.repeat > 1 && args.output.is_some() {
+        bail!("--repeat with --output would overwrite the file; fetch to discard instead");
+    }
+    #[cfg(feature = "insecure-bench")]
+    if args.insecure_no_aead {
+        transport::crypto::insecure::configure(true, false);
+        println!("INSECURE benchmark mode: packet AEAD OFF");
+    }
     let impairment = args.netem.impairment()?;
     let mut config = client_config(&args.server, args.server_name.clone(), &args.auth).await?;
     config.max_udp_payload = args.max_udp_payload;
@@ -472,17 +526,27 @@ async fn run_get(args: GetArgs) -> Result<()> {
     config.stall_timeout = args.stall_timeout;
     config.impairment = impairment;
     let client = Client::connect(config).await?;
-    let output = match &args.output {
-        Some(path) => Output::File(path.clone()),
-        None => Output::Discard,
-    };
+    println!(
+        "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
+        client.session_id(),
+        client.aead(),
+        client.max_udp_payload(),
+        format_duration(client.rtt())
+    );
     let options = FetchOptions {
         max_rate_bps: args.max_rate,
         block_symbols: args.block_symbols,
     };
-    let report = client.fetch(&args.object, output, &options).await?;
-    print_report(&report);
-    print_emulation(&client, &mut EmulationTotals::default());
+    let mut totals = EmulationTotals::default();
+    for _ in 0..args.repeat.max(1) {
+        let output = match &args.output {
+            Some(path) => Output::File(path.clone()),
+            None => Output::Discard,
+        };
+        let report = client.fetch(&args.object, output, &options).await?;
+        print_report(&report);
+        print_emulation(&client, &mut totals);
+    }
     if let Some(path) = &args.output {
         println!("  written to {}", path.display());
     }
@@ -493,20 +557,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
 async fn run_bench(args: BenchArgs) -> Result<()> {
     args.tuning.validate()?;
     #[cfg(feature = "insecure-bench")]
-    {
-        transport::crypto::insecure::configure(args.insecure_no_aead, args.insecure_no_permutation);
-        if args.insecure_no_aead || args.insecure_no_permutation {
-            println!(
-                "INSECURE benchmark mode: packet AEAD {}, ESI permutation {}",
-                if args.insecure_no_aead { "OFF" } else { "on" },
-                if args.insecure_no_permutation {
-                    "OFF"
-                } else {
-                    "on"
-                },
-            );
-        }
-    }
+    args.insecure.apply();
     let impairment = args.netem.impairment()?;
     let pki = generate_pki(&["localhost".into()], "bench-client")?;
     let mut config = ServerConfig::new(
@@ -641,6 +692,16 @@ mod tests {
     #[test]
     fn cli_parses() {
         Cli::try_parse_from(["transport", "get", "random:1:10M", "--ca", "ca.pem"]).unwrap();
+        Cli::try_parse_from([
+            "transport",
+            "get",
+            "random:1:10M",
+            "--ca",
+            "ca.pem",
+            "--repeat",
+            "3",
+        ])
+        .unwrap();
         Cli::try_parse_from([
             "transport",
             "server",

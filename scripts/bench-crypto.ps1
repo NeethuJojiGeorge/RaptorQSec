@@ -51,7 +51,10 @@ for ($round = 0; $round -lt $Rounds; $round++) {
             $arguments = @("--log", "error", "bench", "--size", $Size, "--repeat", "$Repeat") +
                 (Split-Args $scenarios[$scenario]) + (Split-Args $variants[$variant][1])
             $out = & $variants[$variant][0] @arguments 2>&1 | Out-String -Width 4000
-            $goodput = @([regex]::Matches($out, "s: ([0-9.]+) Gbit/s goodput") | ForEach-Object { [double]$_.Groups[1].Value })
+            $goodput = @([regex]::Matches($out, "s: ([0-9.]+) (Gbit|Mbit)/s goodput") | ForEach-Object {
+                $value = [double]$_.Groups[1].Value
+                if ($_.Groups[2].Value -eq "Mbit") { $value / 1000 } else { $value }
+            })
             if ($goodput.Count -lt 2) { Write-Host "$scenario / $variant FAILED:`n$out"; continue }
             $key = "$scenario|$variant"
             if (-not $results.ContainsKey($key)) { $results[$key] = @() }

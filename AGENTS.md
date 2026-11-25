@@ -36,6 +36,18 @@ cargo build --release -p transport --features insecure-bench --target-dir target
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-crypto.ps1
 ```
 
+Every benchmark script has a Linux twin with the same options (`scripts/*.sh`, `--name`
+instead of `-Name`, shared helpers in `scripts/common.sh`); keep the pairs in sync. Between two
+machines: `scripts/remote-server.*` on the server (creates `certs/` on first run, `-Crypto`
+starts one server per protection variant on ports +0/2/4/6/8), `scripts/remote-bench.*` on the
+client; steps and checklist in `doc/usage.md` ("Between two machines"). In PowerShell scripts,
+do not set `$ErrorActionPreference = "Stop"` around `& exe 2>&1` (Windows PowerShell 5.1
+aborts on the first stderr line), and resolve defaults that use `$PSScriptRoot` in the script
+body (it can be empty in parameter defaults). The Linux scripts were only exercised under Git
+Bash on Windows (running the Windows binaries copied to Linux names), not on Linux itself; nor
+has the Rust code been built on Linux. `transport get --repeat N` gives warm transfers between
+machines, like `bench --repeat`.
+
 When changing scheduling, feedback or rate control, run the benchmark matrix, not only plain
 loopback: the loopback RTT (~0.4 ms) hides RTT- and reordering-dependent bugs.
 
@@ -120,7 +132,8 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   its delay lines are unbounded without a bottleneck queue limit.
 * The `insecure-bench` feature (switches in `crypto/insecure.rs`, checked only in
   `KeyRing::seal/open` and `SymbolOrder::esi/fill`) must stay off by default and only be set
-  by `transport bench`. Without the feature the switches are `const false`. Its checks live in
+  from the `--insecure-*` flags of `bench`, `server` and `get` (`InsecureArgs` in cli.rs).
+  Without the feature the switches are `const false`. Its checks live in
   `tests/insecure_bench.rs` (own process: the switches are global), run with
   `cargo test -p transport --features insecure-bench --test insecure_bench`.
 

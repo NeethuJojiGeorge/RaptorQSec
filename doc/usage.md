@@ -93,6 +93,86 @@ Runs server and client in one process on loopback with mutual TLS and prints goo
 overhead (`packets sent / source symbols − 1`), observed loss and, with emulation, the
 emulator's per-direction counters and the measured RTT.
 
+The benchmark scripts exist for Windows (PowerShell) and Linux (bash 4.3+; `scripts/common.sh`
+holds shared helpers). They take the same options, as `-Name` and `--name` respectively:
+
+| Windows | Linux | What |
+|---|---|---|
+| `scripts\bench-matrix.ps1` | `scripts/bench-matrix.sh` | `bench` over a matrix of emulated paths |
+| `scripts\bench-crypto.ps1` | `scripts/bench-crypto.sh` | cost of the AEAD and the permutation (below) |
+| `scripts\remote-server.ps1` | `scripts/remote-server.sh` | server side of a two-machine benchmark |
+| `scripts\remote-bench.ps1` | `scripts/remote-bench.sh` | client side of a two-machine benchmark |
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-matrix.ps1 -Label main
+bash scripts/bench-matrix.sh --label main
+```
+
+Each script's header (or `--help`) documents its options.
+
+### Between two machines
+
+`bench` runs both ends in one process. Between machines, `transport server` runs on one and
+`transport get` on the other; `get --repeat N` fetches N times in one session, so transfers
+after the first are measured with the rate controller already adapted to the path, like
+`bench --repeat`. The `remote-*` scripts wrap this, interleave variants and scenarios, and
+summarize:
+
+1. Build the same commit on both machines (`cargo build --release -p transport`). The
+   operating systems may differ.
+2. On the server machine, start the server. The first run creates certificates for the names
+   or addresses clients will connect to:
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\remote-server.ps1 -Names 192.168.1.10,server.lan
+   bash scripts/remote-server.sh --names 192.168.1.10,server.lan
+   ```
+3. Copy `certs/ca.pem`, `certs/client.pem` and `certs/client.key` to `certs/` on the client
+   machine (`client.key` is secret; e.g. `scp`).
+4. On the client machine:
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\remote-bench.ps1 -Server 192.168.1.10 [-Size 64M] [-Scenarios "real=;loss2=--loss 0.02"]
+   bash scripts/remote-bench.sh --server 192.168.1.10 [--size 64M] [--scenarios "real=;loss2=--loss 0.02"]
+   ```
+   Scenarios add `get` flags, typically the client's network emulation on top of the real
+   path; `real=` (the default) uses the path as it is. The summary has warm and cold goodput
+   in Mbit/s, symbols received beyond K, total overhead and observed loss.
+
+For the cost of the protection between machines, build the `insecure-bench` variant on both
+(below), start the server with `-Crypto` / `--crypto` (one server per variant on ports
+4433, 4435, 4437, 4439, plus 4441 with `-NormalExe`) and run the client with `-Crypto`
+(`-Normal` adds the normal build).
+
+Checklist:
+
+* **Firewall:** the server needs inbound UDP on its QUIC port and data port (4433–4434;
+  4433–4442 with `-Crypto`). The scripts print the commands. The client needs no inbound rule:
+  the server only answers the client's own packets.
+* **NAT:** a client behind NAT works (its address is validated by Bind, kept alive every
+  10 s). A server behind NAT needs both UDP ports forwarded.
+* **MTU:** the default 1400-byte UDP payloads need a path MTU of 1428 bytes (IPv4) or 1448
+  (IPv6). Through tunnels (WireGuard, many VPNs) pass `--max-udp-payload 1200` to the client
+  (`-Extra` / `--extra`); a too large payload fails at connect, when the data channel's Bind
+  is validated.
+* **Certificate names:** the client's `--server` must be one of the names given at generation
+  (else `--server-name`). Delete `certs/` to regenerate.
+* **IPv4/IPv6:** the scripts' default bind address `0.0.0.0` accepts IPv4 only, and the client
+  connects to the first address its `--server` name resolves to. A name that resolves to IPv6
+  first (`localhost` often does) then times out; use the IPv4 address, or start the server with
+  `-Bind ::` / `--bind ::` (dual-stack on Linux by default, IPv6 only on Windows).
+* **Leftover servers:** Ctrl+C or `-StopAfter` / `--stop-after` stop the script's servers. If
+  the PowerShell script is killed instead, its servers keep running
+  (`Get-Process transport | Stop-Process`).
+* **Linux socket buffers:** the transport requests 8 MiB socket buffers, which Linux caps at
+  `net.core.rmem_max`/`wmem_max` (often 208 KiB). At Gbit/s rates raise them:
+  `sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (the scripts warn).
+* **Versions:** both ends must run the same protocol version (checked at connect); build the
+  same commit.
+
+Mixing Windows and Linux is supported: the wire format is platform-independent (big-endian
+data packets, postcard-encoded control messages over QUIC). The platforms differ in
+performance only, e.g. Windows receives one datagram per system call (no UDP receive
+offload), which can make a Windows client's receive thread the bottleneck sooner.
+
 ### Cost of the data-channel protection
 
 Per-operation costs (packet seal/open with AES-128/256-GCM, ESI permutation, and RaptorQ
@@ -110,9 +190,16 @@ the normal binary stays untouched, and compare all four combinations interleaved
 ```
 cargo build --release -p transport --features insecure-bench --target-dir target\insecure
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-crypto.ps1 [-Rounds 5] [-OnlyList loopback] [-NormalExe target\release\transport.exe]
+
+cargo build --release -p transport --features insecure-bench --target-dir target/insecure
+bash scripts/bench-crypto.sh [--rounds 5] [--only loopback] [--normal-exe target/release/transport]
 ```
 
-Never use such a build for real transfers; normal builds do not have the flags.
+Such builds also add the flags to `server` (`--insecure-no-aead`, `--insecure-no-permutation`)
+and `get` (`--insecure-no-aead`; the permutation is the sender's choice). Without the AEAD both
+ends must agree, otherwise the data channel's Bind fails at connect after 10 s ("no BindAck
+received", whose stated causes, blocked UDP or a too large payload, do not apply then). Never
+use such a build for real transfers; normal builds do not have the flags.
 
 ## Network emulation (netem-like)
 
