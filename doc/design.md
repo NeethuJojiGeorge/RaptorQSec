@@ -210,13 +210,45 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     and checks growth once per round trip (as in BBR): when the windowed-max delivery rate has
     not grown by 25% for three round trips it switches to probing. Judging growth per sample
     instead left startup after a fraction of an RTT on long paths (found with the emulator: a
-    50 ms RTT path ran at a third of the achievable rate).
+    50 ms RTT path ran at a third of the achievable rate). Startup also ends when a round's
+    loss exceeds the lowest round loss by 2 points plus three standard errors (rounds of at
+    least 1000 packets, so random loss at the initial rate cannot end it): the doubled rate has
+    overflowed the bottleneck. Probing then starts with a drain phase.
   * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 40 ms)) around
     the windowed maximum delivery rate (window max(10·RTT, 500 ms)).
-  * The minimum loss over the last 5 s, measured over intervals of at least max(RTT, 100 ms)
-    so reordering averages out, is treated as random (non-congestive) loss and compensated
-    (`rate / (1 − loss_floor)`, floor capped at 50%), so random loss does not throttle the
-    transfer, while congestion caps the delivery rate itself.
+  * **Random versus overflow loss.** Loss costs a fountain code only its bandwidth, so loss
+    never slows the sender down as such; random loss is compensated (`rate / (1 − random
+    loss)`, capped at 50%), so a lossy path stays full. What must not be compensated is
+    overflow loss (a full bottleneck queue, an overloaded receiver): sending above the
+    capacity cannot raise goodput. The two differ in how they depend on the rate, and the gain
+    cycle provides the experiment:
+    * Each phase's packet-number range is recorded (the sender passes its next packet number
+      with every `Stats`), and once the receiver's settled counters cover it, its loss is
+      measured exactly between the first and last snapshot inside it (at least 64 packets).
+      The receiver refreshes its settled counters every 512 packets or 5 ms, so phases are
+      measurable down to low rates.
+    * **Random loss** is the lowest loss of the drain phases (gain 0.75) of the last 5 s:
+      below capacity, nothing overflows. Before any drain phase (startup), the lowest loss of
+      intervals of ≥ max(RTT, 100 ms), as before.
+    * **Overflow:** when the cruise phases (gain 1; at least 3, up to 6) lose more than the
+      drain phases by 1 point plus three standard errors of the difference, the pacing target
+      is capped at the cruise phases' delivery rate (total bytes over total time) divided by
+      (1 − mean drain loss). Standard errors come from the phases' own spread when larger than
+      binomial, so bursty random loss widens the margin instead of triggering it. While
+      capped, each set of 6 cruise phases that still loses more than 0.5 points above random
+      moves the ceiling halfway to the capacity measured then (a single noisy measurement
+      would otherwise persist below the detection threshold). A probe phase without excess
+      loss raises the ceiling to what it delivered, if that is 10% above the ceiling (at most
+      +25% per probe); the ceiling is dropped once it exceeds the uncapped target.
+    * Before, the lowest loss of 100 ms intervals served as the random floor. Overflow loss
+      was present in every interval (drain phases are shorter than the intervals), so it was
+      learned as random and compensated, and the windowed-maximum bandwidth follows noisy or
+      bursty delivery peaks: behind a 1 Gbit/s bottleneck without any random loss the sender
+      paced 6–33% above it (6–12% loss, 3–9% symbols beyond K); on Linux an overloaded
+      emulated client lost ~24% of the packets.
+    * Unit simulations (fluid model with a 1000-packet bottleneck queue, statistics one RTT
+      late with ±2 ms timestamp noise): see "Rate control under overflow" in the
+      performance section.
   * Samples taken while the sender was idle (app-limited) can only raise the estimate, and
     old samples are not aged out while idle (as in BBR). Before, the first sample after an
     idle period longer than the window (between transfers, or during a feedback pause)
@@ -331,12 +363,58 @@ results and all Windows results are unaffected.
 
 Fix: the emulated data downlink now models the client's receive buffer (the size the OS
 granted for `socket_buffer`, `--socket-buffer`, default 8 MiB): datagrams past their delivery
-time wait there for the delivery thread, and arrivals
-beyond it are dropped and counted (`receive-buffer drops` in the emulator line), as a kernel
-drops for an application that does not keep up. An overloaded client then shows up as loss,
-which the transport handles like any other, instead of as queueing delay. (Pending
-confirmation on the Linux machine; until then, emulated Linux results of variants faster than
-the client's receive path are not representative.)
+time wait there for the delivery thread, and arrivals beyond it are dropped and counted
+(`receive-buffer drops` in the emulator line), as a kernel drops for an application that does
+not keep up. An overloaded client then shows up as loss instead of as queueing delay.
+
+That exposed the next problem: on the Linux machine the emulated scenarios then lost a fifth
+of all packets (e.g. 100 ms RTT with 2% loss: 41% overhead, 7.8% beyond K), because the rate
+controller compensated overflow loss as if it were random and paced above what the client
+could take. The rate controller now tells the two apart (see "Rate control" and "Rate control
+under overflow" below), and the delay line uses a FIFO when delivery times arrive in order,
+which cuts the emulator's own per-datagram cost at long delays. (Pending confirmation on the
+Linux machine.)
+
+### Rate control under overflow
+
+Overflow loss (a full bottleneck queue, an overloaded receiver) is not compensated any more;
+random loss still is (see "Rate control"). Unit simulations (`rate.rs`, fluid model: 1000-packet
+bottleneck queue, statistics one RTT late with ±2 ms timestamp noise; last 20 s of 30 s;
+`print_simulated_paths`):
+
+| Simulated path | Overflow (before → after) | Delivered after |
+|---|---|---|
+| 1 Gbit/s bottleneck | 65% → 1.8% | 0.998 Gbit/s |
+| 1 Gbit/s bottleneck, 10% random loss | 62% → 2.0% | 0.899 Gbit/s (of 0.9 possible) |
+| 1 Gbit/s bottleneck, 2% loss in 10 ms outages | – → 2.2% | 0.963 Gbit/s (of 0.98) |
+| no bottleneck (2 Gbit/s maximum), 10% random loss | 0% → 0% | 1.80 Gbit/s (paced at the maximum) |
+| bursty delivery: 3 Gbit/s for 10 ms per 100 ms, else 1 Gbit/s | 84% → 5.1% | 1.11 Gbit/s (of 1.2 average) |
+
+The rest is mostly probing (one phase in eight at 1.25×), as with BBR; for the bursty path ~5%
+is the minimum even when pacing exactly at its average. The drain floor takes the lowest drain
+loss, so bursty random loss is under-compensated by up to its average (as before).
+
+Windows, interleaved before/after (2 rounds × 4 transfers of 256 MiB; goodput of the warm
+transfers, the other columns over all transfers including the cold first one):
+
+| Scenario | Warm goodput | Beyond K | Overhead | Loss |
+|---|---|---|---|---|
+| loopback | 3.88 → 3.93 Gbit/s | 0.00 → 0.00% | 0.00 → 0.00% | 0 → 0% |
+| 50 ms RTT | 3.75 → 3.83 | 0.00 → 0.00% | 0.00 → 0.00% | 0 → 0% |
+| 100 ms RTT, 2% loss | 2.81 → 2.84 | 0.98 → 0.99% | 3.04 → 3.08% | 1.99 → 2.03% |
+| 100 ms RTT, 10% loss | 2.46 → 2.48 | 2.76 → 2.98% | 14.19 → 14.44% | 10.01 → 10.01% |
+| 50 ms RTT, 2% in 1 ms outages | 3.28 → 3.20 | 3.15 → 3.11% | 4.74 → 5.28% | 1.51 → 2.03% |
+| 50 ms RTT, ±5 ms correlated jitter, 2% | 2.98 → 2.96 | 0.69 → 0.73% | 2.73 → 2.79% | 1.99 → 2.01% |
+| 50 ms RTT, ±5 ms jitter, 2% | 2.92 → 2.95 | 0.66 → 0.65% | 2.72 → 2.69% | 2.01 → 1.99% |
+| 50 ms RTT, 1 Gbit/s bottleneck | 0.91 → 0.92 | **4.59 → 2.43%** | **12.54 → 6.01%** | **6.93 → 3.25%** |
+| same with 2% random loss | 0.91 → 0.91 | **4.75 → 2.86%** | **15.82 → 9.24%** | **9.37 → 5.75%** |
+
+Random-loss scenarios are unchanged within noise (standard deviations 0.07–0.36 Gbit/s); at
+10% loss the rate stays fully compensated. Behind the bottleneck, overflow loss and waste
+roughly halved; goodput was already at the link's limit (~0.92 Gbit/s of object data on a
+1 Gbit/s link after headers), so it barely moves. The remaining ~3% overflow is more than
+simulated: these numbers include each session's first transfer with startup, and real delivery
+samples are noisier.
 
 ### With emulated latency and jitter
 
@@ -679,7 +757,10 @@ direction, so the control and data channels share loss, bottleneck queue and reo
   the delivery thread takes them (batches of 64); arrivals beyond it are dropped
   (`receive_drops`), so a client that cannot keep up loses packets as with a real socket
   instead of queueing them without bound (see "Linux caveat").
-* `DelayLine`: a tokio task with a min-heap ordered by (delivery time, sequence). Timers are
+* `DelayLine`: a tokio task holding datagrams until their delivery time, ordered by (delivery
+  time, sequence): datagrams in order go to a FIFO (without jitter, all of them), the rest to
+  a min-heap, and delivery merges both. (A heap alone cost a logarithmic, cache-unfriendly
+  step per datagram with ~20,000 waiting at 50 ms and Gbit/s rates.) Timers are
   armed 1 ms early to offset tokio's rounding up to the next millisecond. On Windows,
   `TimerResolution` holds `timeBeginPeriod(1)` while emulation is active: measured tokio sleep
   lateness was ~13 ms with the default 15.6 ms tick and ~1.6 ms with 1 ms resolution.

@@ -728,12 +728,70 @@ impl<T: Send + 'static> DelayLine<T> {
 /// Datagrams handed to the delivery callback before new arrivals are taken in again.
 const DELIVERY_BATCH: usize = 64;
 
-/// Moves datagrams from the delay line's input into `heap`, logging any that were picked up
-/// already past their delivery time. Returns `false` once every sender is gone.
-fn pick_up<T>(
-    pending: &mut UnboundedReceiver<Scheduled<T>>,
-    heap: &mut BinaryHeap<Scheduled<T>>,
-) -> bool {
+/// Datagrams waiting for their delivery time. Without jitter, delivery times arrive in order,
+/// and such datagrams go to a plain FIFO (constant time); only those that would break its
+/// order (jitter, reordering) go to the heap (logarithmic, and cache-unfriendly with the
+/// ~20,000 datagrams of 50 ms at Gbit/s rates). Delivery merges both by (time, sequence).
+struct Schedule<T> {
+    fifo: VecDeque<Scheduled<T>>,
+    heap: BinaryHeap<Scheduled<T>>,
+}
+
+impl<T> Schedule<T> {
+    fn new() -> Schedule<T> {
+        Schedule {
+            fifo: VecDeque::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn push(&mut self, item: Scheduled<T>) {
+        let in_order = self
+            .fifo
+            .back()
+            .is_none_or(|last| (item.at, item.sequence) >= (last.at, last.sequence));
+        if in_order {
+            self.fifo.push_back(item);
+        } else {
+            self.heap.push(item);
+        }
+    }
+
+    /// Earliest delivery time, if any datagram is waiting.
+    fn next_at(&self) -> Option<Instant> {
+        let fifo = self.fifo.front().map(|item| (item.at, item.sequence));
+        let heap = self.heap.peek().map(|item| (item.at, item.sequence));
+        match (fifo, heap) {
+            (Some(a), Some(b)) => Some(a.min(b).0),
+            (a, b) => a.or(b).map(|(at, _)| at),
+        }
+    }
+
+    /// Removes the earliest datagram if it is due at `now`.
+    fn pop_due(&mut self, now: Instant) -> Option<Scheduled<T>> {
+        let fifo = self.fifo.front().map(|item| (item.at, item.sequence));
+        let heap = self.heap.peek().map(|item| (item.at, item.sequence));
+        let from_fifo = match (fifo, heap) {
+            (Some(a), Some(b)) => a <= b,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        let at = if from_fifo { fifo } else { heap }.expect("checked").0;
+        if at > now {
+            return None;
+        }
+        if from_fifo {
+            self.fifo.pop_front()
+        } else {
+            self.heap.pop()
+        }
+    }
+}
+
+/// Moves datagrams from the delay line's input into `schedule`, logging any that were picked
+/// up already past their delivery time. Returns `false` once every sender is gone.
+fn pick_up<T>(pending: &mut UnboundedReceiver<Scheduled<T>>, schedule: &mut Schedule<T>) -> bool {
     let now = Instant::now();
     let mut stale = 0u64;
     let mut oldest = Duration::ZERO;
@@ -745,7 +803,7 @@ fn pick_up<T>(
                     stale += 1;
                     oldest = oldest.max(lateness);
                 }
-                heap.push(item);
+                schedule.push(item);
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break true,
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break false,
@@ -767,7 +825,7 @@ async fn deliver_loop<T>(
     receive_buffer: Option<usize>,
     mut deliver: impl FnMut(T),
 ) {
-    let mut heap = BinaryHeap::new();
+    let mut schedule = Schedule::new();
     // Datagrams past their delivery time that `deliver` has not taken yet (the receive buffer).
     let mut arrived: VecDeque<Scheduled<T>> = VecDeque::new();
     let mut arrived_bytes = 0usize;
@@ -777,16 +835,12 @@ async fn deliver_loop<T>(
     let mut last_late_log = Instant::now();
     loop {
         if open {
-            open = pick_up(&mut pending, &mut heap);
+            open = pick_up(&mut pending, &mut schedule);
         }
         // Datagrams reach the receive buffer at their delivery time; a full buffer drops them.
         let now = Instant::now();
         let mut dropped = 0u64;
-        while heap
-            .peek()
-            .is_some_and(|next: &Scheduled<T>| next.at <= now)
-        {
-            let item = heap.pop().expect("peeked");
+        while let Some(item) = schedule.pop_due(now) {
             if receive_buffer.is_some_and(|capacity| arrived_bytes + item.len > capacity) {
                 dropped += 1;
                 continue;
@@ -824,7 +878,7 @@ async fn deliver_loop<T>(
             tokio::task::yield_now().await;
             continue;
         }
-        let next = heap.peek().map(|next| next.at);
+        let next = schedule.next_at();
         if !open && next.is_none() {
             return;
         }
@@ -834,7 +888,7 @@ async fn deliver_loop<T>(
         tokio::select! {
             biased;
             item = pending.recv(), if open => match item {
-                Some(item) => heap.push(item),
+                Some(item) => schedule.push(item),
                 None => open = false,
             },
             _ = tokio::time::sleep_until(wake.into()), if next.is_some() => {
@@ -1519,6 +1573,36 @@ mod tests {
         assert!(max <= 34.0, "max {max}");
         assert!((mean - 20.0).abs() < 2.5, "mean {mean}");
         assert_eq!(link.lock().unwrap().stats().receive_drops, 0);
+    }
+
+    #[test]
+    fn schedule_releases_in_time_order_from_fifo_and_heap() {
+        let base = Instant::now();
+        let mut schedule = Schedule::new();
+        // In order (FIFO), then out of order (heap), then in order again.
+        let times = [0u64, 2, 4, 1, 3, 6, 5, 6];
+        for (sequence, &ms) in times.iter().enumerate() {
+            schedule.push(Scheduled {
+                at: base + Duration::from_millis(ms),
+                sequence: sequence as u64,
+                len: 1,
+                item: sequence,
+            });
+        }
+        assert!(!schedule.heap.is_empty() && !schedule.fifo.is_empty());
+        assert_eq!(schedule.next_at(), Some(base));
+        // Nothing beyond `now` is released.
+        let mut released = Vec::new();
+        while let Some(item) = schedule.pop_due(base + Duration::from_millis(3)) {
+            released.push(item.item);
+        }
+        assert_eq!(released, [0, 3, 1, 4]);
+        while let Some(item) = schedule.pop_due(base + Duration::from_secs(1)) {
+            released.push(item.item);
+        }
+        // Equal times keep the admission order.
+        assert_eq!(released, [0, 3, 1, 4, 2, 6, 5, 7]);
+        assert_eq!(schedule.next_at(), None);
     }
 
     #[tokio::test(flavor = "current_thread")]

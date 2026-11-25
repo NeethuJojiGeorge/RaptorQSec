@@ -194,6 +194,7 @@ struct RxLoop {
     cache_generation: u64,
     settled_pn: u64,
     since_settle: u32,
+    last_settle: Instant,
 }
 
 impl RxLoop {
@@ -261,8 +262,14 @@ impl RxLoop {
             .highest_pn
             .fetch_max(header.packet_number, Ordering::Release);
         self.since_settle += 1;
-        if self.since_settle >= SETTLE_EVERY {
+        // Every SETTLE_EVERY packets, and at least every SETTLE_INTERVAL at low rates (checked
+        // every 16 packets): the sender measures loss per probe phase from these counters.
+        if self.since_settle >= SETTLE_EVERY
+            || (self.since_settle.is_multiple_of(16)
+                && self.last_settle.elapsed() >= SETTLE_INTERVAL)
+        {
             self.since_settle = 0;
+            self.last_settle = Instant::now();
             self.update_settled();
         }
     }
@@ -290,8 +297,10 @@ impl RxLoop {
 /// Reordering distances above this are logged at debug level (diagnostics).
 const LARGE_REORDER_LOG: u64 = 10_000;
 
-/// Settled counters are recomputed every this many packets.
+/// Settled counters are recomputed every this many packets...
 const SETTLE_EVERY: u32 = 512;
+/// ...and at least this often while packets arrive.
+const SETTLE_INTERVAL: Duration = Duration::from_millis(5);
 /// Minimum lag of `settled_pn` behind `highest_pn`, in packets.
 const SETTLE_MIN_LAG: u64 = 64;
 
@@ -322,6 +331,7 @@ pub fn spawn_rx_thread(
                     cache_generation: u64::MAX,
                     settled_pn: 0,
                     since_settle: 0,
+                    last_settle: Instant::now(),
                 };
                 match downlink {
                     None => {

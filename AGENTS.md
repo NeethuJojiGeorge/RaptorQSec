@@ -121,6 +121,14 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   `highest_pn` last advanced, so time with nothing to send never counts; while silent, only the
   "no feedback" verdict applies). Tail-loss timeouts back off via `timeout_rounds`.
   The rate controller must not age out bandwidth samples while app-limited.
+* Rate control tells random from overflow loss by phase (`rate.rs` module docs): random loss
+  only from drain phases (measured by packet-number range, so `on_stats` needs the sender's
+  next packet number), overflow from cruise phases against drain phases with empirical
+  standard errors. Do not compensate loss measured at or above the delivery rate, and do not
+  use a plain minimum of cruise losses against it (noise makes random loss look like
+  overflow and ratchets the ceiling down). `cargo test -p transport --lib rate::` simulates
+  bottlenecks, random and bursty loss and bursty delivery; `print_simulated_paths` (ignored)
+  prints the outcomes; `transport::rate=debug` logs the controller state every 200 ms.
 * `LossDispersion` only learns from bulk blocks (`!tail`, before any top-up, `observed` once):
   tail blocks carry margins, so their losses would look censored. It assumes bulk budgets
   carry no margin beyond the loss compensation; raising `budget_sigma` or

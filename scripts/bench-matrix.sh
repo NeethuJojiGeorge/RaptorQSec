@@ -8,7 +8,7 @@
 #
 # Build first: cargo build --release -p transport. Means include the first transfer of each
 # session (rate-controller startup). Single runs vary by about +-10% on a busy machine; compare
-# configurations back to back. Takes roughly 7 scenarios x --repeat x 3 s.
+# configurations back to back. Takes roughly 9 scenarios x --repeat x 3 s.
 set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 source "$script_dir/common.sh"
@@ -47,6 +47,9 @@ scenarios=(
     "rtt50-burst1ms|--delay 25ms --loss 0.02 --loss-burst 1ms"
     "rtt50-cjit-loss2|--delay 25ms --jitter 5ms --jitter-time 20ms --loss 0.02"
     "rtt50-jit5-loss2|--delay 25ms --jitter 5ms --loss 0.02"
+    # A 1 Gbit/s bottleneck with its 1000-packet queue: pacing above it only overflows.
+    "rtt50-bneck1g|--delay 25ms --link-rate 1G"
+    "rtt50-bneck1g-loss2|--delay 25ms --loss 0.02 --link-rate 1G"
 )
 
 rows=()

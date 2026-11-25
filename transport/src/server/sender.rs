@@ -618,8 +618,11 @@ impl SessionSender {
                 self.rtt = rtt;
                 self.reorder_packets =
                     (stats.reorder_distance as f64).max(self.reorder_packets * REORDER_DECAY);
+                // Packets queued in the current send batch already carry their numbers; they
+                // were paced at the previous rate but are few (one GSO batch).
+                let next_pn = self.next_pn.load(Ordering::Relaxed);
                 self.rate
-                    .on_stats(Instant::now(), &stats, self.app_limited, rtt);
+                    .on_stats(Instant::now(), &stats, self.app_limited, rtt, next_pn);
                 self.app_limited = false;
             }
         }
