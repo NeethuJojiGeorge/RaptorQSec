@@ -35,6 +35,7 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--no-random`, `--max-random-size` | Disable or bound `random:` objects |
 | `--max-rate`, `--initial-rate`, `--fixed-rate` | Rate control (bits/s, e.g. `500M`, `10G`) |
 | `--max-udp-payload` | Largest datagram (default 1400; symbols are 45 bytes smaller) |
+| `--socket-buffer` | Send/receive buffer of the data socket, 64K to 1G (default 8M; `bench` uses it on both ends). Linux grants at most `net.core.rmem_max`/`wmem_max`; the transport warns when it got less |
 | `--block-symbols` | Max source symbols per block (default 1024, ≤ 56403) |
 | `--window` | Blocks per transfer in flight, i.e. sent but not yet reported decoded (default 128); should cover the bandwidth-delay product |
 | `--max-encoders` | Block encoders held in memory per session (default 24, at least 2 × `--interleave`) |
@@ -76,8 +77,9 @@ Without `-o` the object is verified and discarded. Options: `--server-name` (cer
 default: host of `--server`), `--max-rate`, `--block-symbols`, `--max-udp-payload`, `--aead`,
 `--early-packets` (packets buffered while a transfer's `Accept` is delayed, default 65536 ≈
 90 MB worst case; the server sends no more than this before the client's first feedback),
-`--stall-timeout` (fail when no data arrives for this long, default 30s), and the network
-emulation flags below.
+`--stall-timeout` (fail when no data arrives for this long, default 30s), `--socket-buffer`
+(data socket buffers, default 8M; with emulation also the emulated receive buffer), and the
+network emulation flags below.
 
 Sizes accept binary suffixes (`64K`, `10M`, `1.5G`); rates decimal ones (`500M` = 500 Mbit/s);
 durations `s`, `ms`, `us` (a bare number is milliseconds).
@@ -162,9 +164,14 @@ Checklist:
 * **Leftover servers:** Ctrl+C or `-StopAfter` / `--stop-after` stop the script's servers. If
   the PowerShell script is killed instead, its servers keep running
   (`Get-Process transport | Stop-Process`).
-* **Linux socket buffers:** the transport requests 8 MiB socket buffers, which Linux caps at
-  `net.core.rmem_max`/`wmem_max` (often 208 KiB). At Gbit/s rates raise them:
-  `sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (the scripts warn).
+* **Socket buffers:** the transport requests 8 MiB send and receive buffers for its data
+  socket (`--socket-buffer`). Linux silently caps requests at `net.core.rmem_max`/`wmem_max`
+  (often 208 KiB), which at Gbit/s rates drops packets whenever a thread is briefly busy; raise
+  the limits to at least the requested size, e.g. for the default
+  `sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608` (add them to
+  `/etc/sysctl.conf` to keep them). `transport` warns when it got less than requested (at the
+  default log level), and the Linux scripts check before running. Windows has no such limit:
+  it grants what is requested (checked up to 1 GiB), so there is nothing to set.
 * **Versions:** both ends must run the same protocol version (checked at connect); build the
   same commit.
 
@@ -235,6 +242,14 @@ the socket, and the emulator admitted thousands of them at once and reordered th
 whole backlog (up to ~50 ms instead of the configured ±5 ms). If the reader itself falls
 behind (`transport::netem=debug` logs late deliveries), results are not representative.
 
+When the delivering thread is the one that falls behind (a sender faster than the client can
+decrypt and decode; on Linux, where the reader takes many datagrams per system call), arrived
+datagrams wait in an emulated receive buffer as large as the receive buffer the OS granted
+the client's socket (`--socket-buffer`, default 8 MiB), and the overflow is dropped like a
+kernel drops it, shown as `receive-buffer drops`. Without this
+bound the backlog grew without limit and turned client overload into hundreds of milliseconds
+of delay.
+
 **Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in
 bursts: in a *bad* state every packet is lost, in a *good* state none (netem's `gemodel` with
 `1-h = 100%`, `1-k = 0`).
@@ -264,7 +279,7 @@ and since they act from one packet to the next, their time scale shrinks to micr
 Gbit/s packet rates.
 
 Each bench report shows, per direction, packets offered, lost, queue drops and how many packets
-were reordered (and by how much at most).
+were reordered (and by how much at most), plus receive-buffer drops when there were any.
 
 Examples:
 

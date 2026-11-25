@@ -154,8 +154,12 @@ never fell back to the stream.
   ×2 per round without progress (up to ×16), instead of resending every waiting block's
   shortfall every ~2 RTT indefinitely.
 * `feedback_timeout` (10 s) without feedback, or with data sent that long ago still
-  unreported: the transfer fails with an error to the client. Time with nothing to send (e.g.
-  a slow object source) does not count, only data sent and not reported.
+  unreported while feedback keeps arriving: the transfer fails with an error to the client.
+  Time with nothing to send (e.g. a slow object source) does not count, only data sent and not
+  reported. Once feedback has been missing long enough to pause, only the "no feedback"
+  verdict applies: data unreported since just before an uplink outage (the client briefly
+  busy) had made the server report "no data arriving" for lost feedback (seen as a flaky
+  outage test under parallel test load).
 * The client fails a fetch after `stall_timeout` (30 s) without data, and sends a final
   snapshot when all blocks are decoded, so the sender stops before `Complete` arrives on the
   ordered stream.
@@ -294,6 +298,45 @@ End to end (`scripts/bench-crypto.ps1`, build with the `insecure-bench` feature,
 * The normal build (no switch checks) differs from the feature build with everything on by
   −4.3% to +5.0%, with mixed signs: within noise, so the checks themselves cost nothing
   measurable.
+
+**Linux caveat: emulated scenarios with a fast sender.** On a Linux machine (i7-10700K,
+kernel 5.15) the variants without the permutation were sometimes 20–25% *slower* at 10% loss
+(4 GiB transfers: 2.9–3.2 instead of 3.8 Gbit/s), and always without AEAD and permutation.
+Cause: the sender became faster than the client's emulated receive path, and the overload
+queued up inside the emulator instead of being dropped:
+
+* With emulation, the client reads the socket on one thread and decrypts and decodes on another
+  (see "Network emulation"). On Linux the socket is read with UDP receive offload (GRO), many
+  datagrams per system call, so the reader keeps up with any sender and moves everything into
+  the emulator's delay line, which is unbounded. On Windows the reader takes one datagram per
+  system call and is itself the limit, so excess packets overflow the kernel socket buffer and
+  are dropped, as on a real host. Without emulation there is no delay line either.
+* Removing the permutation (40 ns per packet, more in practice) and the AEAD (~290 ns on each
+  end) tips the balance: the sender then outruns the delivery thread, which copies each packet
+  twice and keeps the emulator's heap. Full protection keeps the sender the slower side.
+* The backlog grows to hundreds of milliseconds: feedback arrives that late, the sender fills
+  its 128-block window and idles (1–2 s per 4 GiB transfer, against ~10 ms), the rate estimate
+  climbs to the 10 Gbit/s cap, and at the end ~30 blocks still in flight need top-ups through
+  the queue (`idle_tail_ms` ~240 instead of ~5).
+
+Evidence (`transport::netem=debug`): every slow transfer coincided with "delay line delivered
+items late" events (247–322 per session) and sender idle above 0.9 s; fast ones had 0–4 events
+and 7–28 ms idle. Without loss (`--link-rate 100G`, emulator on) the same queueing appeared in
+the fast variants (51–188 events, up to 1.3 s idle) but cost little goodput, because the client
+was the limit anyway. On Windows the same variant had no late deliveries. Ruled out: decoding
+cost and failure rate with consecutive repair ESIs (`tests/decode_order.rs`: 3.5–3.6 ms per
+block and ~1% failures at K either way), repair-symbol generation (same work for any ESI), and
+CPU saturation alone (a Windows run pinned to 4 cores kept the normal order). Plain loopback
+results and all Windows results are unaffected.
+
+Fix: the emulated data downlink now models the client's receive buffer (the size the OS
+granted for `socket_buffer`, `--socket-buffer`, default 8 MiB): datagrams past their delivery
+time wait there for the delivery thread, and arrivals
+beyond it are dropped and counted (`receive-buffer drops` in the emulator line), as a kernel
+drops for an application that does not keep up. An overloaded client then shows up as loss,
+which the transport handles like any other, instead of as queueing delay. (Pending
+confirmation on the Linux machine; until then, emulated Linux results of variants faster than
+the client's receive path are not representative.)
 
 ### With emulated latency and jitter
 
@@ -630,7 +673,12 @@ direction, so the control and data channels share loss, bottleneck queue and reo
   received datagrams into a downlink `DelayLine`, which runs on a separate delivery thread
   (`spawn_delivery_thread`) whose callback runs the normal decrypt/decode path; Binds go
   through an uplink `DelayLine`. The emulator timestamps datagrams when they are read, so
-  reading must not wait behind decoding (see "Waste and waiting investigation").
+  reading must not wait behind decoding (see "Waste and waiting investigation"). Datagrams
+  past their delivery time wait in an emulated receive buffer as large as the socket's
+  granted receive buffer (`DataSocket::recv_buffer_size`) until
+  the delivery thread takes them (batches of 64); arrivals beyond it are dropped
+  (`receive_drops`), so a client that cannot keep up loses packets as with a real socket
+  instead of queueing them without bound (see "Linux caveat").
 * `DelayLine`: a tokio task with a min-heap ordered by (delivery time, sequence). Timers are
   armed 1 ms early to offset tokio's rounding up to the next millisecond. On Windows,
   `TimerResolution` holds `timeBeginPeriod(1)` while emulation is active: measured tokio sleep

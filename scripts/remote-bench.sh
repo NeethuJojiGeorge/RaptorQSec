@@ -76,7 +76,7 @@ for file in ca.pem client.pem client.key; do
     }
 done
 cert_dir=$(cd "$cert_dir" && pwd)
-check_socket_buffers
+check_socket_buffers "$extra"
 
 # Variants: name|binary|QUIC port|client flags.
 variants=()

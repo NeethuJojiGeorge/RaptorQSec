@@ -15,28 +15,87 @@ use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 
+use crate::util::format_bytes;
+
 /// Maximum number of bytes handed to the kernel in one segmented send.
 pub const MAX_SEND_BATCH_BYTES: usize = 64_000;
 /// Default socket send/receive buffer size requested from the OS.
 pub const DEFAULT_SOCKET_BUFFER: usize = 8 << 20;
+/// Largest socket buffer requested. Sizes are C `int`s (a 3 GiB request wrapped to a negative
+/// value that Windows accepted and reported back as garbage), and Linux doubles requests
+/// internally.
+pub const MAX_SOCKET_BUFFER: usize = 1 << 30;
 
 pub struct DataSocket {
     io: tokio::net::UdpSocket,
     state: UdpSocketState,
     gso_segments: AtomicUsize,
     local_addr: SocketAddr,
+    recv_buffer: usize,
+}
+
+/// Usable bytes of a socket buffer as reported by the OS: Linux doubles requests to account
+/// for bookkeeping and reports the doubled value; other systems report the usable size.
+fn usable_buffer(reported: usize) -> usize {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        reported / 2
+    } else {
+        reported
+    }
+}
+
+/// Warns when the OS granted less socket buffer than requested. Linux caps requests at
+/// `net.core.rmem_max` / `wmem_max` (often 208 KiB) without failing the request.
+fn warn_if_limited(kind: &str, granted: usize, requested: usize, sysctl: &str) {
+    if granted >= requested {
+        return;
+    }
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        tracing::warn!(
+            "UDP {kind} buffer limited to {} instead of the requested {}; at Gbit/s rates \
+             packets are dropped whenever a thread is briefly busy. Raise the limit: \
+             sudo sysctl -w net.core.{sysctl}={requested}",
+            format_bytes(granted as u64),
+            format_bytes(requested as u64),
+        );
+    } else {
+        tracing::warn!(
+            "UDP {kind} buffer limited to {} instead of the requested {}",
+            format_bytes(granted as u64),
+            format_bytes(requested as u64),
+        );
+    }
 }
 
 impl DataSocket {
-    /// Binds a socket. Must be called within the context of the tokio runtime that will drive
-    /// [`recv`](Self::recv).
+    /// Binds a socket with send and receive buffers of `buffer_bytes` (as far as the OS
+    /// allows; see [`recv_buffer_size`](Self::recv_buffer_size)). Must be called within the
+    /// context of the tokio runtime that will drive [`recv`](Self::recv).
     pub fn bind(addr: SocketAddr, buffer_bytes: usize, enable_gso: bool) -> io::Result<DataSocket> {
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
         if addr.is_ipv6() {
             let _ = socket.set_only_v6(false);
         }
+        let buffer_bytes = buffer_bytes.min(MAX_SOCKET_BUFFER);
         let _ = socket.set_recv_buffer_size(buffer_bytes);
         let _ = socket.set_send_buffer_size(buffer_bytes);
+        // A size that is not a valid C `int` was misreported; fall back to the request.
+        let granted = |reported: io::Result<usize>| {
+            reported
+                .ok()
+                .filter(|&size| size <= i32::MAX as usize)
+                .map_or(buffer_bytes, usable_buffer)
+        };
+        let recv_buffer = granted(socket.recv_buffer_size());
+        let send_buffer = granted(socket.send_buffer_size());
+        tracing::debug!(
+            requested = buffer_bytes,
+            receive = recv_buffer,
+            send = send_buffer,
+            "data socket buffers"
+        );
+        warn_if_limited("receive", recv_buffer, buffer_bytes, "rmem_max");
+        warn_if_limited("send", send_buffer, buffer_bytes, "wmem_max");
         socket.bind(&addr.into())?;
         let socket: std::net::UdpSocket = socket.into();
         let state = UdpSocketState::new((&socket).into())?;
@@ -52,11 +111,17 @@ impl DataSocket {
             state,
             gso_segments: AtomicUsize::new(gso_segments),
             local_addr,
+            recv_buffer,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Usable receive buffer the OS granted, in bytes (may be less than requested).
+    pub fn recv_buffer_size(&self) -> usize {
+        self.recv_buffer
     }
 
     /// Maximum number of datagrams per [`send`](Self::send) call.

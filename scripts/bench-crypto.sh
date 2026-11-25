@@ -11,8 +11,8 @@
 # Needs a build with the `insecure-bench` feature, kept in its own target directory so the
 # normal release binary is not replaced. --normal-exe adds the normal build (always fully
 # protected) as a fifth variant, to show the feature's switch checks cost nothing. Goodput is
-# averaged over the warm transfers (all but the first of each session). Takes roughly
-# rounds x scenarios x variants x 6 s.
+# averaged over the warm transfers (all but the first of each session). --extra is passed to
+# every run (e.g. "--socket-buffer 32M"). Takes roughly rounds x scenarios x variants x 6 s.
 set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 source "$script_dir/common.sh"
@@ -23,10 +23,12 @@ size=256M
 only=""
 exe="$script_dir/../target/insecure/release/transport"
 normal_exe=""
+extra=""
 
 usage() {
     sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
     echo "options: --rounds N --repeat N --size SIZE --only a,b --exe PATH --normal-exe PATH"
+    echo "         --extra \"ARGS\""
 }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,12 +38,14 @@ while [ $# -gt 0 ]; do
         --only) only=$2; shift 2 ;;
         --exe) exe=$2; shift 2 ;;
         --normal-exe) normal_exe=$2; shift 2 ;;
+        --extra) extra=$2; shift 2 ;;
         -h | --help) usage; exit 0 ;;
         *) echo "unknown option $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 [ -x "$exe" ] || { echo "no insecure-bench build at $exe (see --help)" >&2; exit 1; }
-check_socket_buffers
+check_socket_buffers "$extra"
+read -r -a extra_args <<< "$extra"
 
 scenarios=(
     "loopback|"
@@ -67,7 +71,7 @@ for ((round = 1; round <= rounds; round++)); do
             IFS='|' read -r vname vexe vflags <<< "$variant"
             read -r -a variant_args <<< "$vflags"
             if ! out=$("$vexe" --log error bench --size "$size" --repeat "$repeat" \
-                "${scenario_args[@]}" "${variant_args[@]}" 2>&1); then
+                "${scenario_args[@]}" "${variant_args[@]}" "${extra_args[@]}" 2>&1); then
                 echo "$name / $vname FAILED:" >&2
                 echo "$out" >&2
                 continue

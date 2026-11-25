@@ -112,11 +112,14 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   advancing (`receiver_stalled` in `on_feedback`): a receiver that is behind reports stale
   shortfalls, and timeout top-ups from them resend symbols it is about to process.
 * With emulation, the client's socket reader and the emulator's delivery (decrypt/decode) must
-  stay on separate threads: the emulator timestamps datagrams when they are read.
+  stay on separate threads: the emulator timestamps datagrams when they are read. The data
+  downlink's delay line must keep its receive-buffer bound (`spawn_with_task(.., Some(..))`):
+  without it an overloaded client becomes unbounded queueing instead of loss.
 * Liveness (`check_liveness`/`transfer_liveness` in sender.rs): pause after max(1 s, 4 RTT)
   without feedback, fail after `feedback_timeout` without feedback or with sent data still
-  unreported (`unreported_since`, set by the first packet after `highest_pn` last advanced, so
-  time with nothing to send never counts). Tail-loss timeouts back off via `timeout_rounds`.
+  unreported while feedback arrives (`unreported_since`, set by the first packet after
+  `highest_pn` last advanced, so time with nothing to send never counts; while silent, only the
+  "no feedback" verdict applies). Tail-loss timeouts back off via `timeout_rounds`.
   The rate controller must not age out bandwidth samples while app-limited.
 * `LossDispersion` only learns from bulk blocks (`!tail`, before any top-up, `observed` once):
   tail blocks carry margins, so their losses would look censored. It assumes bulk budgets
@@ -146,6 +149,20 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   counts) and `Client::rtt()` expose what happened.
 * For bursty loss, compare "symbols received vs source symbols" over `--repeat` runs, not the
   total overhead: time-based outages make the realized loss of single runs vary widely.
+* When the sender outruns the client's emulated receive path (on Linux, GRO lets the reader
+  thread keep up with any sender), the emulated receive buffer (the socket's granted receive
+  buffer, `--socket-buffer`) drops the overflow: look for "receive-buffer drops" in the
+  emulator line. Before that bound existed, the overload queued without limit (sender idle,
+  late feedback); "delay line delivered items late" (`transport::netem=debug`) and a large
+  sender `idle_ms` are the signs if it ever reappears (`doc/design.md`, "Linux caveat").
+* Socket buffers: `DataSocket::bind` reads back what the OS granted (Linux reports twice the
+  usable size and caps requests at `net.core.rmem_max`/`wmem_max`; Windows grants anything up
+  to `MAX_SOCKET_BUFFER`, 1 GiB, beyond which C `int` sizes overflow) and warns when it got
+  less. Scripts run `transport` with `--log error`, so `check_socket_buffers` in
+  `scripts/common.sh` checks the limits up front, using `--socket-buffer` from the arguments
+  it is given (`PROC_NET_CORE` overrides `/proc/sys/net/core` for testing).
+* `tests/decode_order.rs` (ignored; run with `--release ... -- --ignored --nocapture`) compares
+  decoding cost and failure rate for consecutive vs permuted repair ESIs.
 * `netem::Link::with_seed` gives deterministic link decisions for unit tests.
 * `transport::tls::generate_pki` creates throw-away CAs and certificates.
 * `random:<seed>:<size>` objects are verified block by block by the client.

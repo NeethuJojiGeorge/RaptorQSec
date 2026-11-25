@@ -332,6 +332,9 @@ pub struct LinkStats {
     pub lost: u64,
     /// Datagrams dropped because the bottleneck queue was full.
     pub queue_drops: u64,
+    /// Datagrams dropped at their delivery time because the receiver's buffer was full (the
+    /// receiving application did not keep up; see [`DelayLine::spawn_with_task`]).
+    pub receive_drops: u64,
     /// Bytes of admitted datagrams.
     pub bytes: u64,
     /// Admitted datagrams delivered before a datagram that entered the link earlier.
@@ -342,7 +345,7 @@ pub struct LinkStats {
 
 impl LinkStats {
     pub fn delivered(&self) -> u64 {
-        self.offered - self.lost - self.queue_drops
+        self.offered - self.lost - self.queue_drops - self.receive_drops
     }
 
     /// Counter increments since `earlier`; `max_reorder` is kept as the overall maximum.
@@ -351,6 +354,7 @@ impl LinkStats {
             offered: self.offered - earlier.offered,
             lost: self.lost - earlier.lost,
             queue_drops: self.queue_drops - earlier.queue_drops,
+            receive_drops: self.receive_drops - earlier.receive_drops,
             bytes: self.bytes - earlier.bytes,
             reordered: self.reordered - earlier.reordered,
             max_reorder: self.max_reorder,
@@ -371,6 +375,9 @@ impl fmt::Display for LinkStats {
         )?;
         if self.reordered > 0 {
             write!(f, " (by up to {})", format_duration(self.max_reorder))?;
+        }
+        if self.receive_drops > 0 {
+            write!(f, ", {} receive-buffer drops", self.receive_drops)?;
         }
         Ok(())
     }
@@ -634,6 +641,7 @@ fn erf(x: f64) -> f64 {
 struct Scheduled<T> {
     at: Instant,
     sequence: u64,
+    len: usize,
     item: T,
 }
 
@@ -678,17 +686,24 @@ impl<T: Send + 'static> DelayLine<T> {
     /// Starts the delivery task on the current tokio runtime. The task ends once every handle
     /// is dropped and all queued datagrams have been delivered.
     pub fn spawn(link: Arc<Mutex<Link>>, deliver: impl FnMut(T) + Send + 'static) -> DelayLine<T> {
-        Self::spawn_with_task(link, deliver).0
+        Self::spawn_with_task(link, None, deliver).0
     }
 
     /// Like [`spawn`](Self::spawn), also returning the delivery task, which completes once
     /// every handle is dropped and the queue has drained.
+    ///
+    /// With `receive_buffer`, datagrams whose delivery time has come wait in a buffer of that
+    /// many bytes until `deliver` takes them, like a socket's receive buffer in front of the
+    /// receiving application: datagrams arriving while it is full are dropped (counted as
+    /// `receive_drops`). Without it, a `deliver` slower than the arrivals made the backlog grow
+    /// without bound, turning an overloaded receiver into queueing delay instead of loss.
     pub fn spawn_with_task(
         link: Arc<Mutex<Link>>,
+        receive_buffer: Option<usize>,
         deliver: impl FnMut(T) + Send + 'static,
     ) -> (DelayLine<T>, tokio::task::JoinHandle<()>) {
         let (queue, pending) = unbounded_channel();
-        let task = tokio::spawn(deliver_loop(pending, deliver));
+        let task = tokio::spawn(deliver_loop(pending, link.clone(), receive_buffer, deliver));
         (DelayLine { link, queue }, task)
     }
 
@@ -696,24 +711,98 @@ impl<T: Send + 'static> DelayLine<T> {
     pub fn push(&self, len: usize, item: T) -> bool {
         let admitted = self.link.lock().unwrap().admit(Instant::now(), len);
         match admitted {
-            Some((at, sequence)) => self.queue.send(Scheduled { at, sequence, item }).is_ok(),
+            Some((at, sequence)) => self
+                .queue
+                .send(Scheduled {
+                    at,
+                    sequence,
+                    len,
+                    item,
+                })
+                .is_ok(),
             None => false,
         }
     }
 }
 
-async fn deliver_loop<T>(mut pending: UnboundedReceiver<Scheduled<T>>, mut deliver: impl FnMut(T)) {
+/// Datagrams handed to the delivery callback before new arrivals are taken in again.
+const DELIVERY_BATCH: usize = 64;
+
+/// Moves datagrams from the delay line's input into `heap`, logging any that were picked up
+/// already past their delivery time. Returns `false` once every sender is gone.
+fn pick_up<T>(
+    pending: &mut UnboundedReceiver<Scheduled<T>>,
+    heap: &mut BinaryHeap<Scheduled<T>>,
+) -> bool {
+    let now = Instant::now();
+    let mut stale = 0u64;
+    let mut oldest = Duration::ZERO;
+    let open = loop {
+        match pending.try_recv() {
+            Ok(item) => {
+                let lateness = now.saturating_duration_since(item.at);
+                if lateness > LATE_DELIVERY_LOG {
+                    stale += 1;
+                    oldest = oldest.max(lateness);
+                }
+                heap.push(item);
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break true,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break false,
+        }
+    };
+    if stale > 0 {
+        tracing::debug!(
+            stale,
+            oldest_ms = oldest.as_secs_f64() * 1e3,
+            "delay line picked up items already past their delivery time"
+        );
+    }
+    open
+}
+
+async fn deliver_loop<T>(
+    mut pending: UnboundedReceiver<Scheduled<T>>,
+    link: Arc<Mutex<Link>>,
+    receive_buffer: Option<usize>,
+    mut deliver: impl FnMut(T),
+) {
     let mut heap = BinaryHeap::new();
+    // Datagrams past their delivery time that `deliver` has not taken yet (the receive buffer).
+    let mut arrived: VecDeque<Scheduled<T>> = VecDeque::new();
+    let mut arrived_bytes = 0usize;
     let mut open = true;
+    let mut late = 0u64;
+    let mut max_lateness = Duration::ZERO;
+    let mut last_late_log = Instant::now();
     loop {
+        if open {
+            open = pick_up(&mut pending, &mut heap);
+        }
+        // Datagrams reach the receive buffer at their delivery time; a full buffer drops them.
         let now = Instant::now();
-        let mut late = 0u64;
-        let mut max_lateness = Duration::ZERO;
+        let mut dropped = 0u64;
         while heap
             .peek()
             .is_some_and(|next: &Scheduled<T>| next.at <= now)
         {
             let item = heap.pop().expect("peeked");
+            if receive_buffer.is_some_and(|capacity| arrived_bytes + item.len > capacity) {
+                dropped += 1;
+                continue;
+            }
+            arrived_bytes += item.len;
+            arrived.push_back(item);
+        }
+        if dropped > 0 {
+            link.lock().unwrap().stats.receive_drops += dropped;
+        }
+        // The receiver takes a batch, then new arrivals are taken in again.
+        for _ in 0..DELIVERY_BATCH {
+            let Some(item) = arrived.pop_front() else {
+                break;
+            };
+            arrived_bytes -= item.len;
             let lateness = now.saturating_duration_since(item.at);
             if lateness > LATE_DELIVERY_LOG {
                 late += 1;
@@ -721,12 +810,19 @@ async fn deliver_loop<T>(mut pending: UnboundedReceiver<Scheduled<T>>, mut deliv
             }
             deliver(item.item);
         }
-        if late > 0 {
+        if late > 0 && (arrived.is_empty() || last_late_log.elapsed() >= Duration::from_secs(1)) {
             tracing::debug!(
                 late,
                 max_lateness_ms = max_lateness.as_secs_f64() * 1e3,
                 "delay line delivered items late"
             );
+            late = 0;
+            max_lateness = Duration::ZERO;
+            last_late_log = Instant::now();
+        }
+        if !arrived.is_empty() {
+            tokio::task::yield_now().await;
+            continue;
         }
         let next = heap.peek().map(|next| next.at);
         if !open && next.is_none() {
@@ -738,31 +834,7 @@ async fn deliver_loop<T>(mut pending: UnboundedReceiver<Scheduled<T>>, mut deliv
         tokio::select! {
             biased;
             item = pending.recv(), if open => match item {
-                Some(item) => {
-                    let received = Instant::now();
-                    let mut stale = 0u64;
-                    let mut oldest = Duration::ZERO;
-                    let mut account = |item: &Scheduled<T>| {
-                        let lateness = received.saturating_duration_since(item.at);
-                        if lateness > LATE_DELIVERY_LOG {
-                            stale += 1;
-                            oldest = oldest.max(lateness);
-                        }
-                    };
-                    account(&item);
-                    heap.push(item);
-                    while let Ok(item) = pending.try_recv() {
-                        account(&item);
-                        heap.push(item);
-                    }
-                    if stale > 0 {
-                        tracing::debug!(
-                            stale,
-                            oldest_ms = oldest.as_secs_f64() * 1e3,
-                            "delay line picked up items already past their delivery time"
-                        );
-                    }
-                }
+                Some(item) => heap.push(item),
                 None => open = false,
             },
             _ = tokio::time::sleep_until(wake.into()), if next.is_some() => {
@@ -1423,9 +1495,12 @@ mod tests {
         };
         let link = Arc::new(Mutex::new(Link::with_seed(profile, 7)));
         let (tx, mut rx) = unbounded_channel();
-        let line = DelayLine::spawn(link, move |sent: Instant| {
-            let _ = tx.send((sent, Instant::now()));
-        });
+        // A receive buffer of 20 datagrams: a receiver that keeps up never fills it, even with
+        // several datagrams falling due at once under jitter.
+        let (line, _task) =
+            DelayLine::spawn_with_task(link.clone(), Some(2000), move |sent: Instant| {
+                let _ = tx.send((sent, Instant::now()));
+            });
         for _ in 0..200 {
             line.push(100, Instant::now());
             tokio::time::sleep(Duration::from_micros(200)).await;
@@ -1443,5 +1518,34 @@ mod tests {
         assert!(min >= 9.0, "min {min}");
         assert!(max <= 34.0, "max {max}");
         assert!((mean - 20.0).abs() < 2.5, "mean {mean}");
+        assert_eq!(link.lock().unwrap().stats().receive_drops, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn receive_buffer_drops_what_a_slow_receiver_cannot_take() {
+        for (receive_buffer, delivered_count) in [(None, 100), (Some(1000), 10)] {
+            let link = Link::shared(LinkProfile::default());
+            let (tx, mut rx) = unbounded_channel();
+            let (line, task) =
+                DelayLine::spawn_with_task(link.clone(), receive_buffer, move |i: u32| {
+                    let _ = tx.send(i);
+                });
+            // All 100 datagrams of 100 bytes are due before the receiver takes any of them
+            // (the delivery task only runs once this task awaits).
+            for i in 0..100 {
+                assert!(line.push(100, i));
+            }
+            drop(line);
+            task.await.unwrap();
+            let mut delivered = Vec::new();
+            while let Ok(i) = rx.try_recv() {
+                delivered.push(i);
+            }
+            // A full buffer drops new arrivals; what it holds is delivered in order.
+            assert_eq!(delivered, (0..delivered_count).collect::<Vec<u32>>());
+            let stats = link.lock().unwrap().stats();
+            assert_eq!(stats.receive_drops, u64::from(100 - delivered_count));
+            assert_eq!(stats.delivered(), u64::from(delivered_count));
+        }
     }
 }

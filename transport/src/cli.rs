@@ -78,6 +78,10 @@ struct SenderTuning {
     /// Largest UDP payload in bytes (data packets carry symbols of payload - 45 bytes).
     #[arg(long, default_value_t = DEFAULT_UDP_PAYLOAD)]
     max_udp_payload: u16,
+    /// Send/receive buffer of the data socket (64K to 1G, e.g. 32M); `bench` uses it on both
+    /// ends. Linux grants at most net.core.rmem_max / wmem_max.
+    #[arg(long, default_value = "8M", value_parser = parse_socket_buffer)]
+    socket_buffer: usize,
     /// Maximum source symbols per block (at most 56403).
     #[arg(long, default_value_t = DEFAULT_BLOCK_SYMBOLS)]
     block_symbols: u32,
@@ -159,6 +163,7 @@ impl SenderTuning {
             }
         });
         config.max_udp_payload = self.max_udp_payload;
+        config.socket_buffer = self.socket_buffer;
         config.max_block_symbols = self.block_symbols;
         config.sender.window_blocks = self.window;
         config.sender.max_encoded_blocks = self.max_encoders;
@@ -259,6 +264,10 @@ struct GetArgs {
     /// Largest UDP payload to receive.
     #[arg(long, default_value_t = DEFAULT_UDP_PAYLOAD)]
     max_udp_payload: u16,
+    /// Send/receive buffer of the data socket (64K to 1G, e.g. 32M); with network emulation
+    /// also the emulated receive buffer. Linux grants at most net.core.rmem_max / wmem_max.
+    #[arg(long, default_value = "8M", value_parser = parse_socket_buffer)]
+    socket_buffer: usize,
     /// Acceptable data-channel AEAD algorithms, in order of preference.
     #[arg(long = "aead", default_values = ["aes-256-gcm", "aes-128-gcm"])]
     aead: Vec<AeadAlgorithm>,
@@ -480,6 +489,15 @@ async fn run_server(args: ServerArgs) -> Result<()> {
     server.run().await
 }
 
+/// Parses a socket buffer size (binary suffixes); 64 KiB to 1 GiB.
+fn parse_socket_buffer(text: &str) -> Result<usize> {
+    let bytes = usize::try_from(parse_size(text)?).context("socket buffer too large")?;
+    if !(64 << 10..=transport::udp::MAX_SOCKET_BUFFER).contains(&bytes) {
+        bail!("socket buffer must be between 64K and 1G");
+    }
+    Ok(bytes)
+}
+
 fn split_host(server: &str) -> &str {
     if let Some(rest) = server.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest);
@@ -521,6 +539,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
     let impairment = args.netem.impairment()?;
     let mut config = client_config(&args.server, args.server_name.clone(), &args.auth).await?;
     config.max_udp_payload = args.max_udp_payload;
+    config.socket_buffer = args.socket_buffer;
     config.aead = args.aead.clone();
     config.early_packets = args.early_packets.max(1);
     config.stall_timeout = args.stall_timeout;
@@ -576,6 +595,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     let mut client_config = ClientConfig::new(address, "localhost", vec![pki.ca_cert()?]);
     client_config.identity = Some((pki.client_chain()?, pki.client_key()?));
     client_config.max_udp_payload = args.tuning.max_udp_payload;
+    client_config.socket_buffer = args.tuning.socket_buffer;
     client_config.impairment = impairment.clone();
     let client = Client::connect(client_config).await?;
     println!(
@@ -692,6 +712,16 @@ mod tests {
     #[test]
     fn cli_parses() {
         Cli::try_parse_from(["transport", "get", "random:1:10M", "--ca", "ca.pem"]).unwrap();
+        // The flag's default must match the library default.
+        assert_eq!(
+            parse_socket_buffer("8M").unwrap(),
+            transport::udp::DEFAULT_SOCKET_BUFFER
+        );
+        assert_eq!(parse_socket_buffer("32M").unwrap(), 32 << 20);
+        assert_eq!(parse_socket_buffer("1G").unwrap(), 1 << 30);
+        assert!(parse_socket_buffer("1K").is_err());
+        assert!(parse_socket_buffer("3G").is_err());
+        Cli::try_parse_from(["transport", "bench", "--socket-buffer", "16M"]).unwrap();
         Cli::try_parse_from([
             "transport",
             "get",

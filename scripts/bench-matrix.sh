@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -x "$exe" ] || { echo "no transport binary at $exe (cargo build --release -p transport)" >&2; exit 1; }
-check_socket_buffers
+check_socket_buffers "$extra"
 
 scenarios=(
     "loopback|"

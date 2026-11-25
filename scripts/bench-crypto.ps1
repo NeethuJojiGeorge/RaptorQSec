@@ -14,8 +14,8 @@
     normal release binary is not replaced. -NormalExe adds the normal build (always fully
     protected) as a fifth variant, to show the feature's switch checks cost nothing.
     Goodput is averaged over the warm transfers (all but the first of each session); single
-    runs vary by about +-10%, hence the interleaving. Takes roughly Rounds x scenarios x
-    variants x 6 s.
+    runs vary by about +-10%, hence the interleaving. -Extra is passed to every run (e.g.
+    "--socket-buffer 32M"). Takes roughly Rounds x scenarios x variants x 6 s.
 #>
 param(
     [int]$Rounds = 5,
@@ -24,7 +24,8 @@ param(
     # Comma-separated scenario names; empty runs all.
     [string]$OnlyList = "",
     [string]$Exe = (Join-Path $PSScriptRoot "..\target\insecure\release\transport.exe"),
-    [string]$NormalExe = ""
+    [string]$NormalExe = "",
+    [string]$Extra = ""
 )
 
 $scenarios = [ordered]@{
@@ -49,7 +50,7 @@ for ($round = 0; $round -lt $Rounds; $round++) {
         if ($only.Count -gt 0 -and -not ($only -contains $scenario)) { continue }
         foreach ($variant in $variants.Keys) {
             $arguments = @("--log", "error", "bench", "--size", $Size, "--repeat", "$Repeat") +
-                (Split-Args $scenarios[$scenario]) + (Split-Args $variants[$variant][1])
+                (Split-Args $scenarios[$scenario]) + (Split-Args $variants[$variant][1]) + (Split-Args $Extra)
             $out = & $variants[$variant][0] @arguments 2>&1 | Out-String -Width 4000
             $goodput = @([regex]::Matches($out, "s: ([0-9.]+) (Gbit|Mbit)/s goodput") | ForEach-Object {
                 $value = [double]$_.Groups[1].Value

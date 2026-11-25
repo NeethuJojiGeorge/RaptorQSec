@@ -296,7 +296,9 @@ const SETTLE_EVERY: u32 = 512;
 const SETTLE_MIN_LAG: u64 = 64;
 
 /// Starts the receive thread; it stops when `shutdown` is notified. With a `downlink`, every
-/// received datagram passes through that emulated link before it is processed.
+/// received datagram passes through that emulated link before it is processed, behind an
+/// emulated receive buffer of `receive_buffer` bytes (the socket buffer size).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_rx_thread(
     runtime: tokio::runtime::Runtime,
     socket: Arc<DataSocket>,
@@ -305,6 +307,7 @@ pub fn spawn_rx_thread(
     max_datagram: usize,
     shutdown: Arc<Notify>,
     downlink: Option<Arc<Mutex<Link>>>,
+    receive_buffer: usize,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rqt-client-rx".into())
@@ -334,7 +337,7 @@ pub fn spawn_rx_thread(
                         // delivery path left datagrams waiting in the socket buffer, and the
                         // emulator admitted whole backlogs at once and reordered them across
                         // their entire span with the configured jitter.
-                        let Some(line) = spawn_delivery_thread(link, state) else {
+                        let Some(line) = spawn_delivery_thread(link, receive_buffer, state) else {
                             tracing::error!("cannot start the emulated delivery thread");
                             return;
                         };
@@ -350,7 +353,18 @@ pub fn spawn_rx_thread(
 
 /// Runs the emulated downlink's delay line on its own thread, delivering into `state`. The
 /// thread ends once the returned handle is dropped and the queued datagrams are delivered.
-fn spawn_delivery_thread(link: Arc<Mutex<Link>>, mut state: RxLoop) -> Option<DelayLine<Vec<u8>>> {
+///
+/// The delay line models a receive buffer of `receive_buffer` bytes: when decryption and
+/// decoding fall behind, arrivals beyond it are dropped as the kernel would drop them. This
+/// thread does the receiving application's work while the reader thread only fills the delay
+/// line; on Linux the reader takes many datagrams per system call (GRO) and kept up with any
+/// sender, so without the bound an overloaded client turned into an ever-growing queue
+/// (hundreds of milliseconds of delayed feedback) instead of loss.
+fn spawn_delivery_thread(
+    link: Arc<Mutex<Link>>,
+    receive_buffer: usize,
+    mut state: RxLoop,
+) -> Option<DelayLine<Vec<u8>>> {
     let (line_tx, line_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("rqt-client-deliver".into())
@@ -366,10 +380,11 @@ fn spawn_delivery_thread(link: Arc<Mutex<Link>>, mut state: RxLoop) -> Option<De
                 }
             };
             runtime.block_on(async move {
-                let (line, task) =
-                    DelayLine::spawn_with_task(link, move |mut datagram: Vec<u8>| {
-                        state.handle(&mut datagram)
-                    });
+                let (line, task) = DelayLine::spawn_with_task(
+                    link,
+                    Some(receive_buffer),
+                    move |mut datagram: Vec<u8>| state.handle(&mut datagram),
+                );
                 if line_tx.send(line).is_ok() {
                     let _ = task.await;
                 }

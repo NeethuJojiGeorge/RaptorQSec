@@ -54,6 +54,8 @@ pub struct ClientConfig {
     pub max_udp_payload: u16,
     /// Period of feedback and statistics messages.
     pub feedback_interval: Duration,
+    /// Send/receive buffer requested for the data socket (the OS may grant less, e.g. Linux
+    /// caps it at `net.core.rmem_max`). With emulation, also the emulated receive buffer.
     pub socket_buffer: usize,
     /// How long to try establishing the data channel.
     pub bind_timeout: Duration,
@@ -310,6 +312,9 @@ impl Client {
             usize::from(hello.max_udp_payload),
             rx_shutdown.clone(),
             path.as_ref().map(|path| path.downlink.clone()),
+            // The emulated receive buffer stands in for the real one: as large as the OS
+            // actually granted.
+            socket.recv_buffer_size(),
         )?;
         // Stops the receive thread if connecting fails below.
         let mut shutdown_guard = NotifyOnDrop(Some(rx_shutdown.clone()));

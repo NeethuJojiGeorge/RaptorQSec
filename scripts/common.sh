@@ -53,16 +53,51 @@ drop_first() {
     printf '%s\n' "$@"
 }
 
-# Warns when the kernel caps UDP socket buffers below the 8 MiB the transport requests: at
-# Gbit/s rates small buffers drop packets whenever the receive thread is briefly busy.
+# Prints the bytes of a size such as 8M, 1.5G or 65536 (binary suffixes, as `transport`
+# parses them); fails for anything else.
+size_bytes() {
+    awk -v s="$1" 'BEGIN {
+        if (match(s, /^[0-9.]+/) == 0) exit 1
+        n = substr(s, 1, RLENGTH); u = toupper(substr(s, RLENGTH + 1))
+        sub(/I?B$/, "", u)
+        if (u == "") m = 1; else if (u == "K") m = 1024; else if (u == "M") m = 1024 ^ 2
+        else if (u == "G") m = 1024 ^ 3; else if (u == "T") m = 1024 ^ 4; else exit 1
+        printf "%.0f\n", n * m
+    }'
+}
+
+# Prints the socket buffer size `transport` requests with the given arguments
+# (--socket-buffer SIZE, default 8 MiB).
+requested_socket_buffer() {
+    local -a words
+    local size=8M i
+    read -r -a words <<< "$*"
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        case "${words[i]}" in
+            --socket-buffer) size=${words[i + 1]:-$size} ;;
+            --socket-buffer=*) size=${words[i]#*=} ;;
+        esac
+    done
+    size_bytes "$size"
+}
+
+# Warns when Linux would grant less socket buffer than `transport` requests with the given
+# arguments: it silently caps requests at net.core.rmem_max / wmem_max (often 208 KiB), and at
+# Gbit/s rates small buffers drop packets whenever a thread is briefly busy.
 check_socket_buffers() {
-    local file limit
-    for file in /proc/sys/net/core/rmem_max /proc/sys/net/core/wmem_max; do
+    local requested file name limit dir=${PROC_NET_CORE:-/proc/sys/net/core}
+    local -a raise=()
+    requested=$(requested_socket_buffer "$@") || return 0
+    for file in "$dir/rmem_max" "$dir/wmem_max"; do
         [ -r "$file" ] || continue
+        name=$(basename "$file")
         limit=$(cat "$file")
-        if [ "$limit" -lt 8388608 ]; then
-            echo "warning: $(basename "$file") is $limit bytes; the transport asks for 8 MiB socket buffers." >&2
-            echo "         Raise it for Gbit/s rates: sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216" >&2
+        if [ "$limit" -lt "$requested" ]; then
+            echo "warning: net.core.$name is $limit bytes, below the $requested-byte socket buffers the transport requests (--socket-buffer, default 8 MiB)." >&2
+            raise+=("net.core.$name=$requested")
         fi
     done
+    if [ ${#raise[@]} -gt 0 ]; then
+        echo "         Linux grants at most that limit. Raise it: sudo sysctl -w ${raise[*]}" >&2
+    fi
 }

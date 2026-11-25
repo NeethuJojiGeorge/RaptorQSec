@@ -325,8 +325,9 @@ enum Liveness {
 /// feedback does not report. Feedback normally arrives every 10 ms, so single lost snapshots
 /// are irrelevant; a pause only follows `max(1 s, 4 RTT)` of silence. Unreported data does not
 /// pause the sender (tail-loss timeouts back off instead), but the transfer fails once data
-/// sent `timeout` ago is still unreported: the data path is broken while the control channel
-/// works. Time without anything to send (e.g. a slow object source) does not count.
+/// sent `timeout` ago is still unreported while feedback keeps arriving: the data path is
+/// broken while the control channel works. Time without anything to send (e.g. a slow object
+/// source) does not count.
 fn transfer_liveness(
     now: Instant,
     last_heard: Instant,
@@ -338,11 +339,14 @@ fn transfer_liveness(
     if silence > timeout {
         return Liveness::Dead("no feedback from the client");
     }
-    if unreported_since.is_some_and(|since| now.saturating_duration_since(since) > timeout) {
-        return Liveness::Dead("no data arriving at the client");
-    }
+    // Without feedback the sender cannot tell whether data arrives: wait for the silence
+    // verdict. (Data unreported since just before an uplink outage, e.g. while the client was
+    // briefly busy, otherwise produced "no data arriving" for what was lost feedback.)
     if silence > (rtt * 4).max(MIN_FEEDBACK_PAUSE).min(timeout) {
         return Liveness::Silent;
+    }
+    if unreported_since.is_some_and(|since| now.saturating_duration_since(since) > timeout) {
+        return Liveness::Dead("no data arriving at the client");
     }
     Liveness::Alive
 }
@@ -1468,6 +1472,16 @@ mod tests {
         assert_eq!(
             transfer_liveness(at(10_100), at(10_090), sent, rtt, timeout),
             Liveness::Dead("no data arriving at the client")
+        );
+        // Without feedback, unreported data is no evidence that nothing arrives: an uplink
+        // outage right after the client was briefly busy is still "no feedback".
+        assert_eq!(
+            transfer_liveness(at(10_100), at(8_600), sent, rtt, timeout),
+            Liveness::Silent
+        );
+        assert_eq!(
+            transfer_liveness(at(18_700), at(8_600), sent, rtt, timeout),
+            Liveness::Dead("no feedback from the client")
         );
         // ...but not a sender that had nothing to send.
         assert_eq!(

@@ -69,7 +69,7 @@ if [ ! -x "$exe" ]; then
     exit 1
 fi
 [ -z "$normal_exe" ] || [ -x "$normal_exe" ] || { echo "no transport binary at $normal_exe" >&2; exit 1; }
-check_socket_buffers
+check_socket_buffers "$extra"
 
 # Certificates.
 if [ ! -f "$cert_dir/server.pem" ]; then
