@@ -35,10 +35,34 @@ use crate::wire::packet::{
 const EARLY_PACKET_MARGIN: usize = 4096;
 const EARLY_PACKET_LIFETIME: Duration = Duration::from_secs(5);
 
+/// Transfers remembered as finished, so their late packets are dropped instead of buffered.
+const FINISHED_TRANSFERS: usize = 64;
+
 struct EarlyPacket {
     received: Instant,
     prefix: DataPrefix,
     symbol: Vec<u8>,
+}
+
+/// Packets of transfers not registered yet (their `Accept` is still on the way).
+#[derive(Default)]
+struct EarlyBuffer {
+    packets: VecDeque<EarlyPacket>,
+    /// Recently finished transfers: packets still in flight when a transfer ended would
+    /// otherwise wait here (up to ~98 MB at the default size) until newer ones pushed them out.
+    finished: VecDeque<u32>,
+}
+
+impl EarlyBuffer {
+    /// Drops packets older than `EARLY_PACKET_LIFETIME`, and the allocation once empty (it
+    /// can have grown to tens of thousands of entries).
+    fn expire(&mut self, now: Instant) {
+        self.packets
+            .retain(|packet| now.duration_since(packet.received) <= EARLY_PACKET_LIFETIME);
+        if self.packets.is_empty() {
+            self.packets = VecDeque::new();
+        }
+    }
 }
 
 /// State shared between the receive thread and the client's control tasks.
@@ -56,10 +80,12 @@ pub struct RxShared {
     settled: Mutex<(u64, u64)>,
     transfers: Mutex<HashMap<u32, Arc<TransferRx>>>,
     generation: AtomicU64,
-    early: Mutex<VecDeque<EarlyPacket>>,
+    early: Mutex<EarlyBuffer>,
     /// Capacity of `early`: the advertised `early_packets` plus a margin.
     early_capacity: usize,
     bind_acks: UnboundedSender<[u8; CHALLENGE_LEN]>,
+    /// Memory budget of the blocks being received, shared by all transfers of the client.
+    budget: Arc<ActiveBudget>,
 }
 
 impl RxShared {
@@ -67,6 +93,7 @@ impl RxShared {
         session_id: u64,
         bind_acks: UnboundedSender<[u8; CHALLENGE_LEN]>,
         early_packets: u32,
+        max_active_bytes: u64,
     ) -> RxShared {
         RxShared {
             early_capacity: early_packets as usize + EARLY_PACKET_MARGIN,
@@ -80,9 +107,15 @@ impl RxShared {
             settled: Mutex::new((0, 0)),
             transfers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
-            early: Mutex::new(VecDeque::new()),
+            early: Mutex::new(EarlyBuffer::default()),
             bind_acks,
+            budget: Arc::new(ActiveBudget::new(max_active_bytes)),
         }
+    }
+
+    /// The memory budget for `TransferRx::new`.
+    pub fn budget(&self) -> Arc<ActiveBudget> {
+        self.budget.clone()
     }
 
     /// Highest authenticated packet number whose symbol has been delivered.
@@ -125,9 +158,11 @@ impl RxShared {
                 .insert(transfer.transfer_id, transfer.clone());
             self.generation.fetch_add(1, Ordering::Release);
             let (matching, rest): (VecDeque<_>, VecDeque<_>) = early
+                .packets
                 .drain(..)
                 .partition(|packet| packet.prefix.transfer_id == transfer.transfer_id);
-            *early = rest;
+            early.packets = rest;
+            early.expire(Instant::now());
             matching
         };
         if let Some(oldest) = early_packets.front() {
@@ -144,8 +179,17 @@ impl RxShared {
     }
 
     pub fn unregister(&self, transfer_id: u32) {
+        let mut early = self.early.lock().unwrap();
         self.transfers.lock().unwrap().remove(&transfer_id);
         self.generation.fetch_add(1, Ordering::Release);
+        if early.finished.len() >= FINISHED_TRANSFERS {
+            early.finished.pop_front();
+        }
+        early.finished.push_back(transfer_id);
+        early
+            .packets
+            .retain(|packet| packet.prefix.transfer_id != transfer_id);
+        early.expire(Instant::now());
     }
 
     fn push_early(&self, prefix: DataPrefix, symbol: &[u8]) {
@@ -162,13 +206,18 @@ impl RxShared {
             transfer.on_symbol(prefix.block_id, prefix.esi, symbol);
             return;
         }
+        // A late packet of a finished transfer: nobody will claim it.
+        if early.finished.contains(&prefix.transfer_id) {
+            return;
+        }
         let now = Instant::now();
         while early
+            .packets
             .front()
             .is_some_and(|packet| now.duration_since(packet.received) > EARLY_PACKET_LIFETIME)
-            || early.len() >= self.early_capacity
+            || early.packets.len() >= self.early_capacity
         {
-            if let Some(dropped) = early.pop_front()
+            if let Some(dropped) = early.packets.pop_front()
                 && now.duration_since(dropped.received) <= EARLY_PACKET_LIFETIME
             {
                 tracing::debug!(
@@ -177,7 +226,7 @@ impl RxShared {
                 );
             }
         }
-        early.push_back(EarlyPacket {
+        early.packets.push_back(EarlyPacket {
             received: now,
             prefix,
             symbol: symbol.to_vec(),
@@ -424,6 +473,45 @@ async fn receive_loop(
     }
 }
 
+/// Default of `ClientConfig::max_active_bytes`: about four times the sender's default window
+/// (128 blocks of ~1.4 MB) of blocks being collected or decoded.
+pub const DEFAULT_MAX_ACTIVE_BYTES: u64 = 768 << 20;
+
+/// Bytes of the blocks being collected or decoded, across the transfers of a client, against
+/// a limit. The sender keeps at most its window of blocks in flight (and starts at most two
+/// windows past the oldest incomplete one), so a well-behaved server stays far below; the
+/// limit keeps a misconfigured or misbehaving one from making the client hold unbounded data.
+pub struct ActiveBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl ActiveBudget {
+    pub fn new(limit: u64) -> ActiveBudget {
+        ActiveBudget {
+            used: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// Bytes currently held.
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn try_acquire(&self, bytes: u64) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used + bytes <= self.limit).then_some(used + bytes)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
 enum BlockSlot {
     Idle,
     Collecting(Box<SourceBlockDecoder>),
@@ -449,6 +537,10 @@ struct RxState {
     received: Vec<u32>,
     /// Symbols received per block when its decoding succeeded.
     received_at_decode: Vec<u32>,
+    /// Budget held by this transfer's active blocks.
+    active_bytes: u64,
+    /// Symbols of new blocks dropped because the budget was exhausted.
+    over_budget: u64,
 }
 
 /// Per-block receive record, for diagnostics.
@@ -460,25 +552,58 @@ pub struct BlockRecord {
     pub received_at_decode: u32,
 }
 
-/// Hashes decoded blocks in object order, buffering blocks that complete out of order.
+/// Hashes decoded blocks in object order. A block decoded before an earlier one waits for its
+/// turn and is then read back from the sink (memory or file); only a sink that keeps nothing
+/// (`Output::Discard`) makes it wait as a copy, and the sender's run-ahead limit bounds those.
+/// Before, every block decoded past an incomplete one was copied (~1.4 MB each), without bound
+/// while the oldest block waited for top-ups.
 struct InOrderHasher {
     hasher: Sha256,
     next: u32,
-    pending: BTreeMap<u32, Vec<u8>>,
+    /// Blocks done out of order, with their data if the sink cannot give it back.
+    pending: BTreeMap<u32, Option<Vec<u8>>>,
+    /// Read-back buffer (one block).
+    buffer: Vec<u8>,
 }
 
 impl InOrderHasher {
-    fn push(&mut self, block: u32, data: Vec<u8>) {
+    fn new() -> InOrderHasher {
+        InOrderHasher {
+            hasher: Sha256::new(),
+            next: 0,
+            pending: BTreeMap::new(),
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Adds decoded `block` (already written to `sink`).
+    fn push(
+        &mut self,
+        block: u32,
+        data: Vec<u8>,
+        sink: &dyn BlockSink,
+        layout: &BlockLayout,
+    ) -> std::io::Result<()> {
         if block != self.next {
-            self.pending.insert(block, data);
-            return;
+            self.pending
+                .insert(block, (!sink.can_read_back()).then_some(data));
+            return Ok(());
         }
         self.hasher.update(&data);
+        drop(data);
         self.next += 1;
-        while let Some(data) = self.pending.remove(&self.next) {
-            self.hasher.update(&data);
+        while let Some(entry) = self.pending.remove(&self.next) {
+            match entry {
+                Some(data) => self.hasher.update(&data),
+                None => {
+                    self.buffer.resize(layout.block_data_len(self.next), 0);
+                    sink.read_back(layout.block_offset(self.next), &mut self.buffer)?;
+                    self.hasher.update(&self.buffer);
+                }
+            }
             self.next += 1;
         }
+        Ok(())
     }
 }
 
@@ -488,6 +613,8 @@ pub struct RxCounters {
     pub symbols_received: u64,
     pub decode_attempts: u64,
     pub decode_failures: u64,
+    /// Symbols dropped because the client's memory budget for blocks in progress was full.
+    pub over_budget: u64,
 }
 
 /// Receive state of one transfer.
@@ -500,6 +627,7 @@ pub struct TransferRx {
     verifier: Option<RandomObject>,
     hasher: Option<Mutex<InOrderHasher>>,
     symbols: AtomicU64,
+    budget: Arc<ActiveBudget>,
     /// Signalled when the receiver state changed in a way the sender should learn about soon.
     pub progress: Notify,
     /// Signalled when the transfer finished or failed.
@@ -513,6 +641,7 @@ impl TransferRx {
         sink: Arc<dyn BlockSink>,
         verifier: Option<RandomObject>,
         hash: bool,
+        budget: Arc<ActiveBudget>,
     ) -> TransferRx {
         let num_blocks = layout.num_blocks;
         TransferRx {
@@ -531,17 +660,14 @@ impl TransferRx {
                 done: num_blocks == 0,
                 received: vec![0; num_blocks as usize],
                 received_at_decode: vec![0; num_blocks as usize],
+                active_bytes: 0,
+                over_budget: 0,
             }),
             sink,
             verifier,
-            hasher: hash.then(|| {
-                Mutex::new(InOrderHasher {
-                    hasher: Sha256::new(),
-                    next: 0,
-                    pending: BTreeMap::new(),
-                })
-            }),
+            hasher: hash.then(|| Mutex::new(InOrderHasher::new())),
             symbols: AtomicU64::new(0),
+            budget,
             progress: Notify::new(),
             finished: Notify::new(),
         }
@@ -574,6 +700,22 @@ impl TransferRx {
             }
             BlockSlot::Idle => {
                 let block_len = self.layout.padded_block_len(block) as u64;
+                // Dropped like a lost packet: the sender tops the block up later.
+                if !self.budget.try_acquire(block_len) {
+                    if state.over_budget == 0 {
+                        tracing::warn!(
+                            transfer_id = self.transfer_id,
+                            block,
+                            held_mib = self.budget.used() >> 20,
+                            "memory budget for blocks in progress exhausted: dropping symbols \
+                             of new blocks until blocks complete (the server's window exceeds \
+                             max_active_bytes)"
+                        );
+                    }
+                    state.over_budget += 1;
+                    return;
+                }
+                state.active_bytes += block_len;
                 *slot = BlockSlot::Collecting(Box::new(SourceBlockDecoder::new(
                     0, &self.oti, block_len,
                 )));
@@ -655,15 +797,24 @@ impl TransferRx {
         }
         if error.is_none()
             && let Some(hasher) = &self.hasher
+            && let Err(e) =
+                hasher
+                    .lock()
+                    .unwrap()
+                    .push(block, data, self.sink.as_ref(), &self.layout)
         {
-            hasher.lock().unwrap().push(block, data);
+            error = Some(format!("hashing the object in order failed: {e}"));
         }
 
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         state.blocks[block as usize] = BlockSlot::Done;
         state.received_at_decode[block as usize] = state.received[block as usize];
-        state.active.remove(&block);
+        if state.active.remove(&block) {
+            let block_len = self.layout.padded_block_len(block) as u64;
+            state.active_bytes -= block_len;
+            self.budget.release(block_len);
+        }
         state.completed_count += 1;
         if block == state.completed_prefix {
             state.completed_prefix += 1;
@@ -777,7 +928,19 @@ impl TransferRx {
             symbols_received: self.symbols.load(Ordering::Relaxed),
             decode_attempts: state.decode_attempts,
             decode_failures: state.decode_failures,
+            over_budget: state.over_budget,
         }
+    }
+}
+
+impl Drop for TransferRx {
+    /// Returns the budget of blocks still in progress (a failed or cancelled transfer).
+    fn drop(&mut self) {
+        let held = self.state.get_mut().map_or_else(
+            |poisoned| poisoned.into_inner().active_bytes,
+            |state| state.active_bytes,
+        );
+        self.budget.release(held);
     }
 }
 
@@ -792,7 +955,15 @@ mod tests {
         let data: Vec<u8> = (0..50_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let layout = BlockLayout::compute(data.len() as u64, 64, 100).unwrap();
         let sink = Arc::new(MemorySink::new(data.len() as u64).unwrap());
-        let transfer = Arc::new(TransferRx::new(1, layout, sink.clone(), None, true));
+        let budget = Arc::new(ActiveBudget::new(DEFAULT_MAX_ACTIVE_BYTES));
+        let transfer = Arc::new(TransferRx::new(
+            1,
+            layout,
+            sink.clone(),
+            None,
+            true,
+            budget.clone(),
+        ));
 
         let mut symbol = vec![0u8; 64];
         for block in (0..layout.num_blocks).rev() {
@@ -823,5 +994,153 @@ mod tests {
         let feedback = transfer.feedback(0);
         assert_eq!(feedback.completed_prefix, layout.num_blocks);
         assert!(feedback.progress.is_empty());
+        // Blocks completed in reverse order, all hashed from the sink: no copies kept.
+        assert!(
+            transfer
+                .hasher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// Two-block object for direct hasher tests: (layout, data).
+    fn two_blocks() -> (BlockLayout, Vec<u8>) {
+        let data: Vec<u8> = (0..2_000u32).map(|i| (i % 253) as u8).collect();
+        let layout = BlockLayout::compute(data.len() as u64, 64, 16).unwrap();
+        assert!(layout.num_blocks >= 2);
+        (layout, data)
+    }
+
+    fn block_data(layout: &BlockLayout, data: &[u8], block: u32) -> Vec<u8> {
+        let offset = layout.block_offset(block) as usize;
+        data[offset..offset + layout.block_data_len(block)].to_vec()
+    }
+
+    #[test]
+    fn hasher_reads_out_of_order_blocks_back_instead_of_copying() {
+        let (layout, data) = two_blocks();
+        let sink = MemorySink::new(data.len() as u64).unwrap();
+        let mut hasher = InOrderHasher::new();
+        for block in (0..layout.num_blocks).rev() {
+            let bytes = block_data(&layout, &data, block);
+            sink.write_block(layout.block_offset(block), &bytes)
+                .unwrap();
+            hasher.push(block, bytes, &sink, &layout).unwrap();
+            if block > 0 {
+                // Waiting for block 0, without a copy.
+                assert!(hasher.pending.values().all(Option::is_none));
+            }
+        }
+        assert!(hasher.pending.is_empty());
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        assert_eq!(<[u8; 32]>::from(hasher.hasher.finalize()), expected);
+    }
+
+    #[test]
+    fn hasher_copies_only_for_a_sink_that_keeps_nothing() {
+        let (layout, data) = two_blocks();
+        let sink = super::super::sink::DiscardSink;
+        let mut hasher = InOrderHasher::new();
+        let last = layout.num_blocks - 1;
+        hasher
+            .push(last, block_data(&layout, &data, last), &sink, &layout)
+            .unwrap();
+        assert!(hasher.pending[&last].is_some());
+        for block in 0..last {
+            hasher
+                .push(block, block_data(&layout, &data, block), &sink, &layout)
+                .unwrap();
+        }
+        assert!(hasher.pending.is_empty());
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        assert_eq!(<[u8; 32]>::from(hasher.hasher.finalize()), expected);
+    }
+
+    #[test]
+    fn late_packets_of_finished_transfers_are_not_buffered() {
+        let (bind_acks, _bind_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = RxShared::new(1, bind_acks, 16, DEFAULT_MAX_ACTIVE_BYTES);
+        let prefix = |transfer_id| DataPrefix {
+            transfer_id,
+            block_id: 0,
+            esi: 0,
+        };
+        // Transfer 7 is not registered yet: its packets wait for it.
+        shared.push_early(prefix(7), &[0u8; 64]);
+        shared.push_early(prefix(8), &[0u8; 64]);
+        assert_eq!(shared.early.lock().unwrap().packets.len(), 2);
+        // Transfer 8 finished (registered elsewhere, now gone): its late packets are dropped.
+        shared.unregister(8);
+        assert_eq!(shared.early.lock().unwrap().packets.len(), 1);
+        shared.push_early(prefix(8), &[0u8; 64]);
+        assert_eq!(shared.early.lock().unwrap().packets.len(), 1);
+        // Claiming the last packets releases the buffer's allocation.
+        let (layout, _) = two_blocks();
+        let transfer = Arc::new(TransferRx::new(
+            7,
+            layout,
+            Arc::new(super::super::sink::DiscardSink),
+            None,
+            false,
+            shared.budget(),
+        ));
+        shared.register(transfer);
+        let early = shared.early.lock().unwrap();
+        assert!(early.packets.is_empty());
+        assert_eq!(early.packets.capacity(), 0);
+    }
+
+    #[test]
+    fn budget_limits_blocks_in_progress_and_is_returned() {
+        let (layout, data) = two_blocks();
+        let block_len = layout.padded_block_len(0) as u64;
+        // Room for one block in progress at a time.
+        let budget = Arc::new(ActiveBudget::new(block_len + block_len / 2));
+        let sink = Arc::new(MemorySink::new(data.len() as u64).unwrap());
+        let transfer = Arc::new(TransferRx::new(
+            1,
+            layout,
+            sink.clone(),
+            None,
+            false,
+            budget.clone(),
+        ));
+        let encode = |block: u32| {
+            let mut padded = vec![0u8; layout.padded_block_len(block)];
+            let bytes = block_data(&layout, &data, block);
+            padded[..bytes.len()].copy_from_slice(&bytes);
+            SourceBlockEncoder::new(0, &layout.block_oti(), &padded)
+        };
+        let mut symbol = vec![0u8; 64];
+        // Block 0 holds the budget; a symbol of block 1 is dropped.
+        let encoder0 = encode(0);
+        encoder0.encode_symbol_into(0, &mut symbol);
+        transfer.on_symbol(0, 0, &symbol);
+        assert_eq!(budget.used(), block_len);
+        encode(1).encode_symbol_into(0, &mut symbol);
+        transfer.on_symbol(1, 0, &symbol);
+        assert_eq!(transfer.counters().over_budget, 1);
+        assert!(transfer.feedback(0).progress.iter().all(|p| p.block == 0));
+        // Block 0 completes and returns its budget; block 1 is accepted then.
+        for esi in 1..layout.block_symbols(0) {
+            encoder0.encode_symbol_into(esi, &mut symbol);
+            transfer.on_symbol(0, esi, &symbol);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while transfer.feedback(0).completed_prefix < 1 {
+            assert!(Instant::now() < deadline, "decoding timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(budget.used(), 0);
+        transfer.on_symbol(1, 0, &symbol);
+        assert_eq!(budget.used(), layout.padded_block_len(1) as u64);
+        // A transfer dropped with blocks in progress returns their budget.
+        drop(transfer);
+        assert_eq!(budget.used(), 0);
     }
 }

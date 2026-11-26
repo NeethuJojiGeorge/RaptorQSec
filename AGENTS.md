@@ -133,6 +133,47 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   overflow and ratchets the ceiling down). `cargo test -p transport --lib rate::` simulates
   bottlenecks, random and bursty loss and bursty delivery; `print_simulated_paths` (ignored)
   prints the outcomes; `transport::rate=debug` logs the controller state every 200 ms.
+* Client memory (`doc/design.md`, "Receiver"): blocks in progress draw on the shared
+  `ActiveBudget` (`ClientConfig::max_active_bytes`; a block's budget is returned in
+  `finish_block`, and by `TransferRx`'s `Drop` for blocks still in progress); SHA-256
+  hashing reads out-of-order blocks back from the sink (`BlockSink::read_back`), copying only
+  for sinks that keep nothing, which the sender's `within_run_ahead` (two windows past the
+  completed prefix) bounds; late packets of finished transfers never enter the early buffer.
+  `FileSink` opens its file for reading too.
+* Every queue in `RateController` is bounded by count, not only by its time window (a client
+  controls report timing and contents): append with `push_bounded` (drops the oldest first,
+  so the allocation never exceeds the cap; pushing first and trimming after doubles it). The
+  worst case is ~550 KiB per session (send-time records 192 KiB, settled snapshots 224 KiB);
+  `state_stays_bounded` floods a controller and checks every queue.
+* Rate control also bounds the standing queue by one-way delay: the sender must call
+  `RateController::on_send` for every data packet (send times by packet number; reports give
+  the newest packet number and the receiver's time). A queue above 10 ms (minimum over 100 ms)
+  resets the bandwidth estimate to the delivered rate and drains; keep it a reset, not a
+  ceiling (a ceiling plus jitter killed startup in simulation). Bandwidth samples span
+  max(RTT, 100 ms) outside startup and phases must last at least as long (shorter samples
+  follow noise and stall catch-up peaks; shorter phases average the probe away). Judge
+  changes by the first 2 s too, not only steady state: `print_simulated_paths` prints both,
+  and `RATE_PATH=deep|stall|1g|gaps|gaps1g|outages RATE_TRACE=<from ms>-<to ms>` with the
+  ignored `trace_path` test prints the controller every 20 ms. The simulator's reports carry
+  the newest packet out of the bottleneck queue; reporting all packets sent one RTT ago hides
+  queues. On Windows the sender's CPU is usually the limit: an accurate estimate then makes
+  drain phases throttle it (8–14% less goodput) unless the sender-limited rule (probe below
+  90% of its pacing rate, no queue: pace every phase at 1.25×) applies. Startup's last round
+  gives the same verdict when startup ends without overshoot
+  (`startup_recognizes_a_sender_limit`): warm benchmark transfers last about one gain cycle,
+  and their probes tend to fall into the unmeasured gaps. Check `paced_ms` in the sender
+  statistics (warm transfers should spend ~0 ms waiting for the pacer there), and the
+  simulator's `sender_bps`.
+* Outages (`--loss-burst`) look like overflow to any test on totals: startup judges a round by
+  its slices (`startup_overshoot`), and a too low estimate recovers by repeated probes (each
+  must beat the previous one; no loss criterion). Phases with any app-limited time
+  (`phase_app_limited`) are not measured: a phase spanning the gap between transfers made the
+  next probe "pay off" and doubled the loss behind a 1 Gbit/s link. The simulator's gaps did
+  not show it (`gaps_between_transfers_do_not_drive_probing` guards only the overall level);
+  the matrix scenario `rtt50-bneck1g` did. Judge outage behaviour over many outage
+  patterns (`print_outage_paths`, `print_startup_under_outages`), not one seed: a single
+  pattern shifts with any change of phase timing (one seed showed 1.5 → 2.3% overflow where 10
+  seeds showed 1.7 → 1.6%).
 * `LossDispersion` only learns from bulk blocks (`!tail`, before any top-up, `observed` once):
   tail blocks carry margins, so their losses would look censored. It assumes bulk budgets
   carry no margin beyond the loss compensation; raising `budget_sigma` or
@@ -269,8 +310,9 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   outages ~30% of transfers still take a top-up round trip (was ~80%), for ~+1.5 points of
   extra symbols. The rest are outages longer than the capped margin covers. A balanced drain
   of the last blocks was tried and had no effect. Ideas: a smaller tail (rate × RTT uses the
-  pacing rate, which overestimates the delivery rate under loss), or proactive repair symbols
-  during the final round trip, when the link is otherwise idle.
+  pacing rate, which overestimates the delivery rate under loss, and in sender-limited mode is
+  1.25× the estimate: ~0.3 points of extra symbols estimated under 1 ms outages), or
+  proactive repair symbols during the final round trip, when the link is otherwise idle.
 * Diagnostics for tails: sender debug statistics include `tail_top_ups`, `tail_sigma`,
   `loss_dispersion`, `dispersion_blocks`; trace logs `tail block topped up` (need, timeout or
   not) and `first budget reported` (the dispersion observations).

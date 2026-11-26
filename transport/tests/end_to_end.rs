@@ -359,9 +359,11 @@ async fn latency_jitter_and_loss_in_both_directions() {
         ..LinkProfile::default()
     }));
     let client = Client::connect(config).await.unwrap();
-    // Both directions are delayed by ~15 ms, so the QUIC RTT reflects ~30 ms.
+    // Both directions are delayed by ~15 ms, so the QUIC RTT reflects ~30 ms. Normal jitter
+    // (σ = 5 ms) can bring the few handshake samples well below that (a bound of 20 ms failed
+    // now and then); far above loopback (< 1 ms) is what shows the delay applies.
     assert!(
-        client.rtt() >= Duration::from_millis(20),
+        client.rtt() >= Duration::from_millis(10),
         "rtt {:?}",
         client.rtt()
     );

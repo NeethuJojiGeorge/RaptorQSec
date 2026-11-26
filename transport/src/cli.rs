@@ -683,6 +683,12 @@ fn print_report(report: &FetchReport) {
         counters.decode_attempts,
         counters.decode_failures
     );
+    if counters.over_budget > 0 {
+        line.push_str(&format!(
+            ", {} dropped for lack of buffer budget",
+            counters.over_budget
+        ));
+    }
     if let Some(sent) = report.packets_sent {
         let overhead = sent as f64 / report.source_symbols.max(1) as f64 - 1.0;
         let loss = 1.0 - counters.symbols_received as f64 / sent.max(1) as f64;

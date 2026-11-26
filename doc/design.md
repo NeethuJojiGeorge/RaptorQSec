@@ -55,7 +55,9 @@
 ## Sender: window, scheduling, budgets
 
 **Window and encoders.** Per transfer up to `window_blocks` (default 128) blocks are in flight:
-sent or being sent, and not yet reported decoded. A block is either *sendable* (budget left,
+sent or being sent, and not yet reported decoded. New blocks also start at most two windows
+past the receiver's oldest incomplete block (its completed prefix), which bounds what a
+receiver verifying a SHA-256 in order has to hold (see "Receiver"). A block is either *sendable* (budget left,
 holds an encoder), *waiting* for feedback after its budget is spent, or *rebuilding* its
 encoder. Encoders (`SourceBlockEncoder`, about `2·K·T` bytes: source plus intermediate
 symbols) are limited per session to `max_encoded_blocks` (default 24):
@@ -194,6 +196,32 @@ receive thread (cheap). The K-th symbol moves the decoder to a coding thread for
 attempt; symbols arriving meanwhile are queued and fed into a follow-up attempt if the first
 fails. This keeps the receive thread from blocking on Gaussian elimination.
 
+Memory on the client:
+
+* **Blocks in progress** (collected or decoding, ~1.4 MB each at the defaults) draw on a
+  budget shared by all fetches of a client (`ClientConfig::max_active_bytes`, default
+  768 MiB, about four times what a server with the default window keeps in flight). Symbols
+  of a new block beyond it are dropped like lost packets (the sender tops the block up),
+  counted (`RxCounters::over_budget`, "dropped for lack of buffer budget" in reports) and
+  warned about once. A well-behaved server stays far below; the budget keeps a misconfigured
+  one (`--window`) from making the client hold unbounded data.
+* **SHA-256 verification** hashes in object order. Blocks decoded past an incomplete one used
+  to wait as copies (~1.4 MB each) until it completed, and the sender's window counts only
+  undecoded blocks, so while the oldest block waited for top-ups the copies grew without bound
+  (a few round trips of data normally, ~75 MB at 3 Gbit/s and 100 ms). Now they are read back
+  from the output when their turn comes (memory, or the file, normally from the page cache);
+  only `Output::Discard` keeps copies, and the sender starts new blocks at most two windows
+  past the oldest incomplete one (`within_run_ahead`; it knows that block from the feedback's
+  completed prefix), which bounds them at ~350 MB.
+* **Early packets** (transfers not registered yet, up to `early_packets` + 4096, ~98 MB at the
+  default): late packets of finished transfers are dropped instead of buffered (the last 64
+  finished transfers are remembered; before, they waited there until newer packets pushed them
+  out, possibly for good), and the buffer's allocation is released once it is empty.
+* Fixed: the replay window (64K packets, 8 KB). Proportional to the object: per-block
+  bookkeeping (~40 bytes a block); `Output::Memory` holds the object by design. The emulator's
+  delay lines hold what is in flight on the emulated path (rate × delay, e.g. ~31 MB at
+  5 Gbit/s and 50 ms), as a real network would.
+
 Feedback snapshots read `highest_pn` *before* locking the state, and the receive thread
 updates `highest_pn` *after* delivering a symbol, so a snapshot always accounts for every
 packet up to `highest_pn` (the sender relies on this for top-ups).
@@ -218,9 +246,87 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     50 ms RTT path ran at a third of the achievable rate). Startup also ends when a round's
     loss exceeds the lowest round loss by 2 points plus three standard errors (rounds of at
     least 1000 packets, so random loss at the initial rate cannot end it): the doubled rate has
-    overflowed the bottleneck. Probing then starts with a drain phase.
-  * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 40 ms)) around
-    the windowed maximum delivery rate (window max(10·RTT, 500 ms)).
+    overflowed the bottleneck. The round is judged by its *slices* (one per report, at least
+    64 packets): the latest half of them (at least 3) must all show that excess, or the round
+    must lose 10 points more than the lowest with at least half of its slices above. Overflow
+    loses packets in every slice once the queue is full; outages hit a few. Judged by its
+    total, a round with two 1 ms outages (26% of 50 ms rounds at 2% loss) ended startup: in a
+    simulation 10 of 20 sessions stopped below half the capacity (down to 0.29 of 4 Gbit/s),
+    now 1 of 20 (three consecutive slices hit by outages look like overflow). With fewer than
+    4 slices (round trips under ~40 ms) the total decides. A standing queue also ends startup,
+    in a round without bandwidth growth (see "Standing queue" below), and both overshoot exits
+    reset the bandwidth estimate to the delivery rate of the last max(RTT, 100 ms). Probing
+    then starts with a drain phase and two cruise phases (instead of six) before the first
+    probe.
+  * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 100 ms)) around
+    the windowed maximum delivery rate (window max(10·RTT, 500 ms)). Once the target reaches
+    the configured maximum, the sender paces at the maximum in every phase: a probe could not
+    go above it to make up for the drain (which cost 3% at a 2 Gbit/s maximum), and loss below
+    the path's capacity is random anyway.
+  * **Probing again.** A probe phase whose packets were delivered at least 15% faster than the
+    cruise phases before it (in a chain of probes: than the previous probe), without a queue,
+    is followed by another probe right away (as BBRv2's ProbeBW_UP). A too low estimate (an
+    early startup exit, a receiver stall, traffic that left) then grows 25% per probe and
+    measurement (~150–200 ms) instead of per 800 ms cycle: a bottleneck that triples is
+    reached within a second instead of ~4 s (unit test). A full path ends the chain (delivery
+    stops growing, or a queue builds). Loss is no criterion: overflow cannot raise delivery,
+    random loss scales with it, and an outage in a probe broke the chain. Comparing each
+    probe with the last cruise rate instead of the previous probe kept a full path probing for
+    good (a unit test ended at 1.5× the bottleneck). Phases in which the sender ran out of
+    data at any point (a transfer's tail, the gap before the next request) are not measured at
+    all (no loss, delivery or sender-limited verdict): a cruise phase spanning the gap between
+    transfers delivered far below the capacity, the next probe "paid off" against it, and
+    behind a full 1 Gbit/s link on Windows the observed loss doubled (3.3 → 6.8%, 10
+    standing-queue drains in one 4-transfer run; with the rule 1.8–2.6% per warm transfer and
+    no drains, against 2.4–2.7% before the probing changes).
+  * **Bandwidth samples** span max(RTT, 100 ms) of receiver time (25 ms in startup, for fast
+    growth), and phases last as long, so a probe is not averaged away with the drain after it.
+    Per-report samples (~10 ms) varied by tens of percent with timestamp noise, and a receiver
+    that stalls now and then (coding bursts, scheduling) delivers at its peak in any short
+    window without a stall: the maximum followed those peaks (Linux: 9.6 Gbit/s samples while
+    3 Gbit/s was delivered).
+  * **Standing queue.** Pacing alone does not bound the data in flight (BBR has a congestion
+    window, TCP a receive window): any error of the estimate above the capacity grows a queue
+    at the bottleneck or in the receiver's buffer until it overflows, and deep buffers
+    overflow late and sporadically, which the loss comparison below misses. The sender records
+    the send time of a packet number every 0.5 ms (`RateController::on_send`; each report
+    prunes the records to its newest packet, so a round trip's worth is kept, a few hundred;
+    at most 8192 = 4 s, 192 KiB, if reports stop: every queue of the controller has a count
+    bound besides its time window, ~550 KiB per session in the worst case); each receiver
+    report states its newest packet number and the receiver's time, so report time minus send
+    time is the one-way delay plus a constant clock offset (no protocol change). Its minimum
+    over 10 s is the delay without a queue; the excess, as minimum over the last
+    max(100 ms, RTT/2) (against jitter and the backlog of brief receiver stalls, which clears
+    again), is the standing queue. Above 10 ms (above emulated jitter of ±5 ms, below what an
+    8 MiB receive buffer holds at 5 Gbit/s), the bandwidth estimate is reset to the delivery
+    rate of the last max(RTT, 100 ms) and the sender paces at 0.75× until the queue is gone
+    (queue ÷ 0.25, at most max(500 ms, 4·RTT)); the next decision waits for reports on packets
+    sent after the drain. It is a reset, not a ceiling: a false alarm costs only the
+    estimate's samples. (A first version set a ceiling and, in a simulation with ±5 ms delay
+    drift, ended startup on jitter and stayed at 0.44 of 2 Gbit/s.) In startup a queue
+    (20 ms filter) holds the rate and ends startup in a round without growth. Drain phases
+    whose packets met a queue are not used as random-loss samples. Two details that cost a
+    transfer each when missing: queue decisions wait until the delivery window holds no idle
+    time (a reset right after the pause between transfers took the rate down to 652 Mbit/s on a
+    2 Gbit/s path for a whole transfer), and a delay sample needs a report whose newest packet
+    number advanced since the previous report (reports before the first packet carry 0, which
+    may be sent only later and faked a minimum 36 ms too low, i.e. a permanent queue).
+  * **Sender-limited.** Once the estimate is accurate, a sender whose own speed (CPU) is the
+    limit paces at about that speed: drain phases at 0.75× and cruise phases at exactly the
+    estimate (which the sender's speed varies around) slowed it for nothing. On Windows the
+    sender then waited for the pacer 5% of the time and warm goodput with loss or jitter fell
+    8–14% (the old controller's noise-inflated estimate kept even drain phases above what the
+    CPU could send). When a probe phase sends less than 90% of its pacing rate (packet numbers
+    × the receiver's average packet size) and the queue is below 2 ms, every phase paces at
+    1.25×; a queue or a probe that reaches its rate again ends it. (Comparing the probe's
+    packet rate with the cruise phase's instead misfired whenever the target dropped between
+    the two.) Startup gives the same verdict when it ends without overshoot (growth stopped,
+    no loss excess, no queue) and its last round sent below 90% of the doubled rate: the first
+    probe can be a transfer away. Warm benchmark transfers on Windows last ~0.8 s, as long as a
+    gain cycle, so probes kept falling into the gaps between transfers, which are not measured
+    (see "Probing again"); the sender then waited for the pacer 50–150 ms per warm transfer
+    (0 ms with the startup verdict). Before, the gap probes themselves set the verdict: their
+    sending rate included the gap.
   * **Random versus overflow loss.** Loss costs a fountain code only its bandwidth, so loss
     never slows the sender down as such; random loss is compensated (`rate / (1 − random
     loss)`, capped at 50%), so a lossy path stays full. What must not be compensated is
@@ -251,9 +357,9 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
       bursty delivery peaks: behind a 1 Gbit/s bottleneck without any random loss the sender
       paced 6–33% above it (6–12% loss, 3–9% symbols beyond K); on Linux an overloaded
       emulated client lost ~24% of the packets.
-    * Unit simulations (fluid model with a 1000-packet bottleneck queue, statistics one RTT
-      late with ±2 ms timestamp noise): see "Rate control under overflow" in the
-      performance section.
+    * Unit simulations (fluid model: bottleneck FIFO, reports one RTT late carrying the
+      newest packet out of the queue, ±2 ms timestamp noise): see "Rate control under
+      overflow" in the performance section.
   * Samples taken while the sender was idle (app-limited) can only raise the estimate, and
     old samples are not aged out while idle (as in BBR). Before, the first sample after an
     idle period longer than the window (between transfers, or during a feedback pause)
@@ -440,10 +546,22 @@ symbols itself and takes the same state lock. On Windows (interleaved, 2 rounds 
 50 ms RTT 3.64 → 3.74, 100 ms RTT with 2% loss 2.84 → 2.91, with 10% loss 2.54 → 2.63 (and
 768 receive-buffer drops → 0, the only drops of the run), the other scenarios within noise;
 behind the 1 Gbit/s bottleneck beyond K was 2.2–3.2% either way (it varies that much between
-runs of the same build). Pending confirmation on the Linux machine. Not
-changed yet, to be revisited with the Linux results: delivery samples are not bounded by the
-rate at which those packets were sent (BBR bounds them, for the same reason), and a drain phase
-whose loss is overflow can still set the random floor.
+runs of the same build).
+
+Linux with 8 coding threads against 16 (`bench-matrix.sh`, receive-buffer drops in % of the
+packets sent): 100 ms RTT with 2% loss 13.1 → 6.0%, with 10% loss 3.1 → 0.5%, 1 ms outages
+2.5 → 0.35%, correlated jitter 2.0 → 1.05%. Not fixed: independent ±5 ms jitter (13.3%; most
+datagrams then take the delay line's heap, so the emulated client is slower) and the
+unprotected variant at 50 ms RTT (`bench-crypto.sh`: 22.5% slower than full protection, some
+transfers at 5.1 Gbit/s and others at 2.9–3.6). In both the emulated client is genuinely slower
+than the sender, and the transport should then send at the client's rate without extra loss.
+It did not, because nothing bounded the queue (see "Standing queue" in "Rate control"):
+reproduced on Windows with a 2 Gbit/s bottleneck and a 15 MB queue (`--delay 25ms --link-rate
+2G --queue-limit 11000`): 14.5 / 2.3 / 1.2% loss in three transfers, bandwidth estimate
+2.10–2.26 Gbit/s on the 2.0 link, startup up to 4.5 Gbit/s, the loss-based ceiling never set.
+With the queue-delay limit and windowed bandwidth samples: 4.4 / 0 / 0% (beyond K 2.87 / 1.08 /
+0.21% instead of 4.75 / 4.22 / 2.56%), with 2% random loss 5.75 / 1.99 / 2.00%; only the first
+transfer's startup still overflows. Pending confirmation on the Linux machine.
 
 ### Rate control under overflow
 
@@ -485,6 +603,119 @@ roughly halved; goodput was already at the link's limit (~0.92 Gbit/s of object 
 1 Gbit/s link after headers), so it barely moves. The remaining ~3% overflow is more than
 simulated: these numbers include each session's first transfer with startup, and real delivery
 samples are noisier.
+
+With the standing-queue limit and windowed bandwidth samples, the simulator was made more
+realistic first: reports carry the newest packet *out of the queue* (a queue delays them as it
+delays real ones), and paths can stall or drift. Old controller → new, overflow in steady state
+(last 20 s of 30 s) and in the first 2 s (startup included; transfers of a few hundred MiB last
+about that long), and the delivered rate:
+
+| Simulated path | Steady overflow | First 2 s overflow | Steady delivered | First 2 s delivered |
+|---|---|---|---|---|
+| 1 Gbit/s, 1000-packet queue | 2.67 → 1.14% | 11.4 → 6.4% | 0.999 → 0.998 G | 0.903 → 0.867 G |
+| same, 10% random loss | 3.11 → 1.14% | 13.7 → 6.1% | 0.900 → 0.898 | 0.811 → 0.778 |
+| same, 2% loss in 10 ms outages | 1.54 → 1.88% | 8.8 → 11.9% | 0.958 → 0.967 | 0.860 → 0.853 |
+| 2 Gbit/s, 11,000-packet queue | 0.57 → 0% | 14.5 → 0.9% | 2.000 → 2.000 | 1.756 → 1.669 |
+| same, 2% random loss | 0.56 → 0% | 14.3 → 0.8% | 1.960 → 1.960 | 1.719 → 1.634 |
+| receiver at 6 Gbit/s stalling 20 ms per 100 ms (avg 4.8) | 0.35 → 0.98% | 14.3 → 1.2% | 4.761 → 4.646 | 4.174 → 3.840 |
+| no bottleneck, 2 Gbit/s maximum, 10% random loss | 0 → 0% | 0 → 0% | 1.800 → 1.800 | 1.574 → 1.518 |
+| same, delay drifting ±5 ms, 2% loss | 0 → 0% | 0 → 0% | 1.960 → 1.960 | 1.754 → 1.662 |
+| 1 Gbit/s, delay drifting ±5 ms, 2% loss | 2.31 → 1.48% | 24.5 → 7.7% | 0.979 → 0.968 | 0.897 → 0.851 |
+| sender limited to 3 Gbit/s, no bottleneck, 2% loss | – → 0% | – → 0% | – → 2.940 (all it can) | – → 2.406 |
+| same, 2.8 Gbit/s bottleneck, 11,000- / 1000-packet queue | – → 0 / 1.98% | – → 0 / 2.3% | – → 2.800 / 2.745 | – → 2.30 / 2.28 |
+
+("Old" was measured by disabling the new mechanisms in the same simulator, before its packet
+numbers were rounded up to whole packets; the 10 ms outages vary with that: they are random.)
+
+Costs: the first 2 s deliver 1–8% less (startup samples over 25 ms instead of per report grow
+the rate more slowly: per-report samples gave 4–17% more but up to 20% overflow), and a 100 ms
+probe at 1.25× exceeds an 11 ms queue, so shallow queues still overflow ~1–2% in steady state.
+
+Windows, interleaved against the previous commit (2 rounds × 4 transfers of 256 MiB; warm
+goodput, the other columns over all transfers including the cold first one), after the
+sender-limited rule and before the two transfer-start fixes above:
+
+| Scenario | Cold goodput | Warm goodput | Beyond K | Loss |
+|---|---|---|---|---|
+| loopback | 3.18 → 3.10 Gbit/s | 3.82 → 3.95 | 0 → 0% | 0 → 0% |
+| 50 ms RTT | 2.34 → 2.18 | 3.71 → 3.62 | 0 → 0% | 0 → 0% |
+| 100 ms RTT, 2% loss | 1.56 → 1.54 | 2.82 → 2.77 | 1.07 → 0.88% | 1.97 → 1.99% |
+| 100 ms RTT, 10% loss | 1.46 → 1.51 | 2.56 → 2.56 | 2.69 → 1.91% | 10.04 → 9.94% |
+| 50 ms RTT, 2% in 1 ms outages | 1.80 → 1.98 | 3.20 → 3.08 | 3.28 → 2.96% | 1.95 → 1.94% |
+| 50 ms RTT, ±5 ms correlated jitter, 2% | 2.12 → 1.98 | 2.96 → 2.87 | 0.66 → 0.61% | 1.99 → 2.01% |
+| 50 ms RTT, ±5 ms jitter, 2% | 2.03 → 1.93 | 2.91 → 2.86 | 0.62 → 0.59% | 2.01 → 1.98% |
+| 50 ms RTT, 1 Gbit/s bottleneck | 0.83 → 0.82 | 0.91 → 0.90 | 3.39 → 2.81% | **6.05 → 3.39%** |
+| same, 2% loss | 0.84 → 0.81 | 0.91 → 0.90 | 3.12 → 2.71% | 6.67 → 5.15% |
+| 50 ms RTT, 2 Gbit/s, 15 MB queue | 1.43 → 1.42 | 1.75 → 1.66 (one transfer at 1.00) | **3.87 → 0.79%** | **5.14 → 0.72%** |
+
+Warm goodput is within noise (standard deviations 0.05–0.23 Gbit/s), with a slight lean below
+in the jittery and lossy scenarios (2–4%); cold transfers are up to 7% slower (startup). The
+1.00 Gbit/s transfer was the reset across the pause between transfers, fixed since: 12 more
+transfers on that path ran at 1.79–1.83 Gbit/s warm with 0% loss (cold 1.41–1.42, 0.7–4%).
+The first comparison, before the sender-limited rule, had warm goodput 8–14% lower with loss or
+jitter.
+
+**Outages in startup.** With 1 ms outages a startup round could show a loss excess from
+outages alone and end startup early (`loss_overshoot`, no queue) at a fraction of the capacity,
+e.g. 1.6 Gbit/s on Windows; the probe cycle then took several 800 ms cycles to recover, so some
+sessions' first transfers ran at 1.1–1.5 Gbit/s and the second was still slow (paced_ms up to
+3.1 s per transfer). It cost more than before the standing-queue change: the loss exit resets
+the estimate to the delivered rate, and phases last 100 ms instead of 50 ms. Requiring a round
+without bandwidth growth for the loss exit too (as for the queue exit) doubled the simulated
+first-2-s overflow with bursty delivery (7.7 → 13.9%): a receiver bursting its delivery fakes
+growth. Instead the round is judged by its slices, and probes that pay off are repeated (both
+in "Rate control"). The simulator models these outages now (Poisson starts, exponential
+lengths, 1 ms mean, inside 10 ms steps; `print_outage_paths` averages 10 patterns, since one
+shifts with any change of phase timing). Old → new, 2% loss in 1 ms outages:
+
+| Simulated path | Steady overflow | Steady delivered | First 2 s overflow | First 2 s delivered |
+|---|---|---|---|---|
+| 1 Gbit/s bottleneck | 1.70 → 1.62% | 0.952 → 0.950 G | 4.73 → 5.73% | 0.809 → 0.827 G |
+| 2 Gbit/s, 11,000-packet queue | 0 → 0% | 1.916 → 1.914 | 1.11 → 2.52% | 1.478 → 1.556 |
+| no bottleneck (4 Gbit/s maximum) | 0 → 0% | 3.917 → 3.918 | 0 → 0% | **2.189 → 2.959** |
+
+Startup now runs up to the bottleneck instead of stopping early on an outage, which costs some
+early overflow where there is one. The other simulated paths are unchanged within 1 point
+(steady and first 2 s), the bursty-delivery path included (first 2 s 7.7 → 8.6%).
+
+Windows, 50 ms RTT with 2% loss in 1 ms outages, 20 sessions per build alternated (first two
+transfers of 256 MiB each), without → with the changes (slices, probing again, unmeasured gap
+phases, startup's sender-limited verdict):
+
+| | First transfer | Second transfer | First < 1.6 Gbit/s | Second < 2.5 Gbit/s | Waiting for the pacer (1st / 2nd) |
+|---|---|---|---|---|---|
+| without | 1.48 Gbit/s | 2.52 Gbit/s | 10 of 20 | 8 of 20 | 1010 / 253 ms |
+| with | **2.00** | **3.07** | **0 of 20** | **0 of 20** | 367 / 1 ms |
+
+(Before the gap rule and the startup verdict, an earlier run had 1.95 / 2.99 Gbit/s, 1 and 2
+slow sessions, and waited 427 / 4 ms; with the gap rule alone the second transfer waited
+51 ms, see "Sender-limited".) Symbols beyond K 2.42 → 3.56%: slow sessions waste less (their
+tails hold fewer blocks), which lowers the average without the changes; the old build's fast
+first transfers wasted ~2.3%, the new ones ~3.7%. Part of that (~0.3 points, estimated) is
+the tail sized from the pacing rate (`tail_block_count`), which in sender-limited mode is
+1.25× the estimate (4.9 Gbit/s while ~3.3 were sent). No receive-buffer or queue drops in
+either build: the faster sender does not overrun the client; observed loss above 2% is the
+outages' variance (~14 outages per 0.7 s transfer, about ±0.75 points per transfer).
+
+Windows matrix, interleaved without → with the same changes (2 rounds × 4 transfers of
+256 MiB; cold = first transfer of each round, warm = the others; beyond K and loss over all):
+
+| Scenario | Cold goodput | Warm goodput | Beyond K | Loss |
+|---|---|---|---|---|
+| loopback | 3.19 → 3.14 Gbit/s | 3.91 → 3.80 | 0 → 0% | 0 → 0% |
+| 50 ms RTT | 2.20 → 2.23 | 3.52 → 3.54 | 0 → 0% | 0 → 0% |
+| 100 ms RTT, 2% loss | 1.53 → 1.51 | 2.76 → 2.74 | 0.92 → 1.06% | 2.02 → 2.03% |
+| 100 ms RTT, 10% loss | 1.47 → 1.47 | 2.51 → 2.51 | 1.83 → 1.96% | 9.96 → 10.00% |
+| 50 ms RTT, 2% in 1 ms outages | **0.76 → 1.98** | **2.59 → 2.99** (sd 0.62 → 0.16) | 2.62 → 3.23% | 2.00 → 2.21% |
+| 50 ms RTT, ±5 ms correlated jitter, 2% | 1.88 → 1.93 | 2.72 → 2.84 | 1.05 → 0.61% | 2.01 → 2.01% |
+| 50 ms RTT, ±5 ms jitter, 2% | 1.87 → 1.89 | 2.81 → 2.78 | 0.60 → 0.64% | 2.01 → 2.00% |
+| 50 ms RTT, 1 Gbit/s bottleneck | 0.81 → 0.80 | 0.90 → 0.91 | 2.90 → 2.70% | 3.43 → 2.96% |
+| same, 2% loss | 0.81 → 0.80 | 0.90 → 0.90 | 2.72 → 2.58% | 5.11 → 4.73% |
+| 50 ms RTT, 2 Gbit/s, 15 MB queue | 1.42 → 1.42 | 1.83 → 1.80 | 0.83 → 0.81% | 0.76 → 0.70% |
+
+Only the outage scenario changes beyond noise: the old build's slow sessions (cold 0.60 and
+0.92 Gbit/s, warm down to 1.56) are gone. Before the gap rule, the same comparison had the
+1 Gbit/s bottleneck's loss doubled (3.30 → 6.80%, see "Probing again").
 
 ### With emulated latency and jitter
 

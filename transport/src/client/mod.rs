@@ -29,7 +29,7 @@ use crate::wire::packet::{
     PacketType, seal_packet,
 };
 
-pub use receiver::RxCounters;
+pub use receiver::{DEFAULT_MAX_ACTIVE_BYTES, RxCounters};
 use receiver::{RxShared, TransferRx, spawn_rx_thread};
 pub use sink::{BlockSink, Output};
 use sink::{DiscardSink, FileSink, MemorySink};
@@ -70,6 +70,10 @@ pub struct ClientConfig {
     /// its own `feedback_timeout`, 10 s by default, and reports an error; this catches a
     /// server that went silent).
     pub stall_timeout: Duration,
+    /// Memory for blocks being received (collected or decoded), across all fetches of the
+    /// client. Symbols of further blocks are dropped (the server tops them up later). The
+    /// default is about four times what a server with the default window keeps in flight.
+    pub max_active_bytes: u64,
 }
 
 impl ClientConfig {
@@ -92,6 +96,7 @@ impl ClientConfig {
             impairment: None,
             early_packets: DEFAULT_EARLY_PACKETS,
             stall_timeout: Duration::from_secs(30),
+            max_active_bytes: DEFAULT_MAX_ACTIVE_BYTES,
         }
     }
 }
@@ -302,6 +307,7 @@ impl Client {
             hello.session_id,
             bind_tx,
             config.early_packets,
+            config.max_active_bytes,
         ));
         let rx_shutdown = Arc::new(Notify::new());
         spawn_rx_thread(
@@ -491,6 +497,7 @@ impl Client {
             sink.clone(),
             verifier,
             accept.sha256.is_some(),
+            self.rx.budget(),
         ));
         self.rx.register(transfer.clone());
         let _registration = Registration {

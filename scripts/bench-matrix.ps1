@@ -38,6 +38,8 @@ $scenarios = [ordered]@{
     # A 1 Gbit/s bottleneck with its 1000-packet queue: pacing above it only overflows.
     "rtt50-bneck1g"       = "--delay 25ms --link-rate 1G"
     "rtt50-bneck1g-loss2" = "--delay 25ms --loss 0.02 --link-rate 1G"
+    # A 2 Gbit/s bottleneck with a 15 MB queue, like a receive buffer: overflows late.
+    "rtt50-bneck2g-deepq" = "--delay 25ms --link-rate 2G --queue-limit 11000"
 }
 $only = @($OnlyList -split "," | Where-Object { $_ })
 

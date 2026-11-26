@@ -60,7 +60,8 @@ const REORDER_MARGIN: f64 = 1.25;
 pub struct SenderConfig {
     /// Maximum number of blocks of a transfer in flight (sent or being sent, not yet reported
     /// decoded). Blocks waiting for feedback need no encoder, so this is cheap; it should cover
-    /// the bandwidth-delay product.
+    /// the bandwidth-delay product. New blocks also start at most two windows past the
+    /// receiver's oldest incomplete block (see `within_run_ahead`).
     pub window_blocks: usize,
     /// Maximum number of RaptorQ block encoders held in memory per session (each about
     /// `2·K·T` bytes). Encoders of blocks waiting for feedback are evicted when memory is
@@ -828,6 +829,7 @@ impl SessionSender {
                 let transfer = &self.transfers[&transfer_id];
                 if transfer.slots.len() + transfer.preparing >= window
                     || transfer.next_prepare >= transfer.layout.num_blocks
+                    || !within_run_ahead(transfer.next_prepare, transfer.acked_prefix, window)
                     || self.unstarted + self.preparing_new >= prefetch
                 {
                     break;
@@ -1293,6 +1295,7 @@ impl SessionSender {
         }
         let now = Instant::now();
         let packet_number = self.next_pn.fetch_add(1, Ordering::Relaxed);
+        self.rate.on_send(now, packet_number);
         let block = self.blocks[slot].as_mut().expect("sendable slot is active");
         let esi = block.next_esi(&self.prp);
 
@@ -1389,6 +1392,17 @@ impl SessionSender {
     }
 }
 
+/// Whether `block` may be started while the receiver reports the blocks before `acked_prefix`
+/// complete: at most two windows past the oldest incomplete block. A receiver verifying a
+/// SHA-256 hashes in object order and holds blocks decoded past an incomplete one until it
+/// completes (as copies when it keeps no output); the window alone counts only undecoded
+/// blocks, so while the oldest block waited for top-ups that grew without bound. Two windows
+/// cover the blocks in flight plus those completing while the oldest takes a top-up round or
+/// two (one window would stall the sender above ~5 Gbit/s at 100 ms RTT).
+fn within_run_ahead(block: u32, acked_prefix: u32, window: usize) -> bool {
+    u64::from(block) < u64::from(acked_prefix) + 2 * window as u64
+}
+
 /// Reads and RaptorQ-encodes one source block.
 fn encode_block(
     source: &dyn ObjectSource,
@@ -1406,6 +1420,16 @@ fn encode_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ahead_is_two_windows_past_the_oldest_incomplete_block() {
+        assert!(within_run_ahead(0, 0, 128));
+        assert!(within_run_ahead(255, 0, 128));
+        assert!(!within_run_ahead(256, 0, 128));
+        assert!(within_run_ahead(1255, 1000, 128));
+        assert!(!within_run_ahead(1256, 1000, 128));
+        assert!(within_run_ahead(u32::MAX, u32::MAX, 1));
+    }
 
     #[test]
     fn tail_covers_one_round_trip_of_blocks() {
