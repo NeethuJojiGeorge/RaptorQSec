@@ -65,6 +65,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-matrix.ps1 -La
   receive-buffer drops: the client did not keep up) and `pre_emu` (never reached the emulator:
   dropped by the kernel). If observed loss is well above the configured loss and neither
   column accounts for it, the cause is elsewhere; look at the sender and rate debug logs.
+* `scripts/trace-bench.*` (`--bench "ARGS"`, `--trace`) runs one scenario with the rate,
+  sender and emulator debug logs and prints per transfer: loss, receive-buffer drops, pacer
+  and idle time, the client delivery thread's backlog episodes (datagrams delivered or picked
+  up ≥ 20 ms after arrival) and the controller's queue resets and caps; `--trace` adds the
+  controller state every 200 ms next to those episodes. Start there when `rxbuf` is above 0
+  or transfers are bimodal.
 * `--log "error,transport::server::sender=debug"` prints per-transfer sender statistics
   (top-ups, timeout top-ups, idle time with every block waiting and the part of it in the
   tail, pacing time, final estimates).
@@ -148,8 +154,14 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Rate control also bounds the standing queue by one-way delay: the sender must call
   `RateController::on_send` for every data packet (send times by packet number; reports give
   the newest packet number and the receiver's time). A queue above 10 ms (minimum over 100 ms)
-  resets the bandwidth estimate to the delivered rate and drains; keep it a reset, not a
-  ceiling (a ceiling plus jitter killed startup in simulation). Bandwidth samples span
+  resets the bandwidth estimate and drains; keep it a reset, not a ceiling (a ceiling plus
+  jitter killed startup in simulation). Throughput comes first: for a fountain code, sending
+  above the capacity costs only discarded packets, sending below it costs throughput. So
+  resets (also startup's overshoot exit) go no lower than what was demonstrably delivered
+  (`demonstrated_delivery`: best of the latest and the last 3 delivery windows), not the
+  latest window alone, which caught slow moments of the client
+  (`resets_keep_what_was_delivered`). Judge a change by goodput first, then by waste.
+  Bandwidth samples span
   max(RTT, 100 ms) outside startup and phases must last at least as long (shorter samples
   follow noise and stall catch-up peaks; shorter phases average the probe away). Judge
   changes by the first 2 s too, not only steady state: `print_simulated_paths` prints both,
@@ -170,10 +182,12 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   (`phase_app_limited`) are not measured: a phase spanning the gap between transfers made the
   next probe "pay off" and doubled the loss behind a 1 Gbit/s link. The simulator's gaps did
   not show it (`gaps_between_transfers_do_not_drive_probing` guards only the overall level);
-  the matrix scenario `rtt50-bneck1g` did. Judge outage behaviour over many outage
-  patterns (`print_outage_paths`, `print_startup_under_outages`), not one seed: a single
-  pattern shifts with any change of phase timing (one seed showed 1.5 → 2.3% overflow where 10
-  seeds showed 1.7 → 1.6%).
+  the matrix scenario `rtt50-bneck1g` did. A probe cut that way is repeated (at most 3 in a
+  row) only if no probe was measured for a whole cycle (`probes_cut_by_gaps_are_repeated`):
+  repeating every cut probe added overflow behind a full link. Judge outage behaviour over
+  many outage patterns (`print_outage_paths`, `print_startup_under_outages`), not one seed: a
+  single pattern shifts with any change of phase timing (one seed showed 1.5 → 2.3% overflow
+  where 10 seeds showed 1.7 → 1.6%).
 * `LossDispersion` only learns from bulk blocks (`!tail`, before any top-up, `observed` once):
   tail blocks carry margins, so their losses would look censored. It assumes bulk budgets
   carry no margin beyond the loss compensation; raising `budget_sigma` or
@@ -191,7 +205,10 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   (15–23% extra loss with 2% configured), and the extra loss made more coding work. With 4
   coding threads instead of 16 the same scenario lost nothing extra.
 * Network emulation (`netem.rs`) must stay client-side and opt-in (`ClientConfig::impairment`);
-  its delay lines are unbounded without a bottleneck queue limit.
+  its delay lines are unbounded without a bottleneck queue limit. Their schedule runs on the
+  emulated client's delivery thread, so its cost counts as the client's: out-of-order
+  datagrams go to a timing wheel (a binary heap cost ~5 points of that thread's time under
+  ±5 ms jitter); `schedule_matches_a_sorted_reference_under_jitter_and_gaps` checks the order.
 * The `insecure-bench` feature (switches in `crypto/insecure.rs`, checked only in
   `KeyRing::seal/open` and `SymbolOrder::esi/fill`) must stay off by default and only be set
   from the `--insecure-*` flags of `bench`, `server` and `get` (`InsecureArgs` in cli.rs).
@@ -217,7 +234,11 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   Receive-buffer drops that appear with random loss but not without it, at the same rate, point
   at the delivery thread waiting for a CPU (coding work); compare `--coding-threads` values and
   the user CPU time (`time`) of the runs. Kernel drops before the emulator show in the matrix
-  column `pre_emu`, and on Linux in `RcvbufErrors` (`/proc/net/snmp`).
+  column `pre_emu`, and on Linux in `RcvbufErrors` (`/proc/net/snmp`). `transport::netem=debug`
+  logs the delivery thread's load every 200 ms (`delivery thread load`: shares of wall time in
+  the emulator's schedule and in delivery; `trace-bench` shows the maximum per transfer):
+  with reordering, delivery itself costs ~20% more (Windows: 44–48% against 35–41% of wall
+  time at ~290,000 datagrams per second), which a real receiver pays too.
 * Socket buffers: `DataSocket::bind` reads back what the OS granted (Linux reports twice the
   usable size and caps requests at `net.core.rmem_max`/`wmem_max`; Windows grants anything up
   to `MAX_SOCKET_BUFFER`, 1 GiB, beyond which C `int` sizes overflow) and warns when it got

@@ -55,7 +55,8 @@
 //!   a queue, is followed by another right away, so a too low estimate recovers within a
 //!   second instead of 25% per 800 ms cycle.
 //! * **Gaps.** A phase in which the sender ran out of data (a transfer's tail, the pause before
-//!   the next) is not measured: it measures the gap, not the path.
+//!   the next) is not measured: it measures the gap, not the path. Such a probe is repeated if
+//!   no probe was measured for a cycle, or transfers as long as a cycle can starve probing.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -177,6 +178,13 @@ const QUEUE_EMPTY: Duration = Duration::from_millis(2);
 /// A probe phase that sent less than this share of its pacing rate was limited by the sender's
 /// own speed (CPU), not by the pacer.
 const SENDER_LIMITED_PROBE: f64 = 0.9;
+/// Resets of the bandwidth estimate go no lower than the best of this many recent delivery
+/// windows (see `reset_bandwidth`).
+const DELIVERY_WINDOWS: usize = 3;
+/// A probe phase in which the sender ran out of data is repeated (if no probe was measured for
+/// a cycle), up to this many times in a row (a transfer's tail and the request for the next
+/// take one or two phases).
+const MAX_PROBE_RETRIES: u32 = 3;
 /// Packet numbers seen with a queue, kept for excluding drain phases (bounded for safety).
 const MAX_QUEUED_PNS: usize = 4096;
 
@@ -283,6 +291,10 @@ pub struct RateController {
     /// The sender ran out of data during the current phase or startup round (it is then not
     /// measured).
     phase_app_limited: bool,
+    /// Probe phases repeated in a row because the sender ran out of data in them.
+    probe_retries: u32,
+    /// When the last probe phase ended without the sender running out of data.
+    probe_measured_at: Option<Instant>,
     /// Bandwidth estimate when startup ended (diagnostics).
     startup_exit_bps: f64,
     /// Reference for send times in microseconds.
@@ -309,6 +321,13 @@ pub struct RateController {
     queued_pns: VecDeque<u64>,
     /// Receiver (timestamp_us, bytes) of the last round trip, for the recent delivery rate.
     delivery_history: VecDeque<(u64, u64)>,
+    /// Delivery rates of the last consecutive windows of max(RTT, `DELIVERY_WINDOW`) without
+    /// idle time (when each ended), the floor of resets.
+    delivery_windows: VecDeque<(Instant, f64)>,
+    /// Receiver (timestamp_us, bytes) where the current window began.
+    window_start: Option<(u64, u64)>,
+    /// The sender ran out of data in the current window.
+    window_idle: bool,
     /// Whether the last probe phase (or startup's last round, if it ended without overshoot)
     /// sent clearly less than its pacing rate: the sender's own speed is the limit, not the
     /// path.
@@ -367,6 +386,8 @@ impl RateController {
             after_startup: false,
             probe_reference: None,
             phase_app_limited: false,
+            probe_retries: 0,
+            probe_measured_at: None,
             startup_exit_bps: 0.0,
             epoch: now,
             send_times: VecDeque::new(),
@@ -379,6 +400,9 @@ impl RateController {
             queue_holdoff_pn: 0,
             queued_pns: VecDeque::new(),
             delivery_history: VecDeque::new(),
+            delivery_windows: VecDeque::new(),
+            window_start: None,
+            window_idle: false,
             sender_limited: false,
             phase_rate: (0.0, 0),
             packet_bytes: 0.0,
@@ -478,9 +502,28 @@ impl RateController {
     }
 
     /// Keeps receiver (time, bytes) snapshots of about the last round trip (at least
-    /// `DELIVERY_WINDOW`).
-    fn record_delivery(&mut self, stats: &SessionStats, rtt: Duration) {
+    /// `DELIVERY_WINDOW`), and the delivery rates of the last consecutive windows of that
+    /// length without idle time.
+    fn record_delivery(&mut self, now: Instant, stats: &SessionStats, rtt: Duration, idle: bool) {
         let window_us = rtt.max(DELIVERY_WINDOW).as_micros() as u64;
+        self.window_idle |= idle;
+        match self.window_start {
+            Some((start_us, start_bytes)) if stats.timestamp_us >= start_us + window_us => {
+                if !self.window_idle {
+                    let elapsed_us = stats.timestamp_us - start_us;
+                    let rate = stats.bytes.saturating_sub(start_bytes) as f64 * 8.0 * 1e6
+                        / elapsed_us as f64;
+                    push_bounded(&mut self.delivery_windows, (now, rate), DELIVERY_WINDOWS);
+                }
+                self.window_start = Some((stats.timestamp_us, stats.bytes));
+                self.window_idle = false;
+            }
+            Some((start_us, _)) if stats.timestamp_us < start_us => {
+                self.window_start = Some((stats.timestamp_us, stats.bytes));
+            }
+            Some(_) => {}
+            None => self.window_start = Some((stats.timestamp_us, stats.bytes)),
+        }
         if self
             .delivery_history
             .back()
@@ -535,21 +578,37 @@ impl RateController {
             .any(|&pn| (range.start_pn..range.end_pn).contains(&pn))
     }
 
-    /// Replaces the bandwidth estimate by the recent delivery rate: after a queue built up, the
-    /// maximum holds samples above the capacity (noise, catch-up bursts), while what got through
-    /// over the last round trip of a busy bottleneck is its capacity. Not a ceiling: a spurious
-    /// reset (jitter mistaken for a queue) costs only the samples, and probing restores them.
-    fn reset_bandwidth(&mut self, now: Instant, delivered_bps: f64) {
+    /// What the path or receiver demonstrably took lately: the best of the latest delivery
+    /// window (`recent`, sliding) and the last `DELIVERY_WINDOWS` consecutive windows without
+    /// idle time (none older than `DELIVERY_WINDOWS` + 1 windows).
+    fn demonstrated_delivery(&self, now: Instant, recent: f64, rtt: Duration) -> f64 {
+        let age = rtt.max(DELIVERY_WINDOW) * (DELIVERY_WINDOWS as u32 + 1);
+        self.delivery_windows
+            .iter()
+            .filter(|&&(at, _)| now.duration_since(at) <= age)
+            .fold(recent, |best, &(_, rate)| best.max(rate))
+    }
+
+    /// Lowers the bandwidth estimate to what was demonstrably delivered: after a queue built
+    /// up, the maximum holds samples above the capacity (noise, catch-up bursts), while a busy
+    /// bottleneck delivers its capacity. Not to the latest window alone: that caught receivers
+    /// at a slow moment (Linux: resets to 2.0–2.7 Gbit/s, once for a whole session, with a
+    /// client taking 3–5), and for a fountain code sending a little above the capacity costs
+    /// only discarded packets, sending below it costs throughput. Not a ceiling either: a
+    /// spurious reset (jitter mistaken for a queue) costs only the samples, and probing
+    /// restores them.
+    fn reset_bandwidth(&mut self, now: Instant, recent_bps: f64, rtt: Duration) {
+        let delivered_bps = self.demonstrated_delivery(now, recent_bps, rtt);
         let current = self.max_bandwidth();
         self.bandwidth_samples.clear();
         self.bandwidth_samples
             .push_back((now, delivered_bps.min(current).max(1.0)));
     }
 
-    /// Starts draining a standing queue: resets the bandwidth estimate to the delivered rate and
-    /// paces below it for as long as the queue takes to empty.
+    /// Starts draining a standing queue: resets the bandwidth estimate to what was demonstrably
+    /// delivered and paces below it for as long as the queue takes to empty.
     fn drain_queue(&mut self, now: Instant, delivered_bps: f64, rtt: Duration) {
-        self.reset_bandwidth(now, delivered_bps);
+        self.reset_bandwidth(now, delivered_bps, rtt);
         // The latest (short-filtered) queue, emptied at the drain gain's deficit.
         let queue = self.fast_queue_delay.max(self.queue_delay);
         let drain = Duration::from_secs_f64(queue.as_secs_f64() / (1.0 - QUEUE_DRAIN_GAIN));
@@ -560,6 +619,7 @@ impl RateController {
         tracing::debug!(
             queue_ms = self.queue_delay.as_secs_f64() * 1e3,
             delivered_mbps = (delivered_bps / 1e6) as u64,
+            bandwidth_mbps = (self.max_bandwidth() / 1e6) as u64,
             mode = ?self.mode,
             "standing queue: rate reset to the delivered rate, draining"
         );
@@ -596,7 +656,7 @@ impl RateController {
     ) {
         self.sample_queue(now, stats, rtt);
         self.record_settled(now, stats);
-        self.record_delivery(stats, rtt);
+        self.record_delivery(now, stats, rtt, app_limited);
         if stats.packets > 0 {
             self.packet_bytes = stats.bytes as f64 / stats.packets as f64;
         }
@@ -730,6 +790,7 @@ impl RateController {
                 self.phase_start_pn = Some(next_pn);
                 self.phase_rate = (0.0, 0);
                 self.phase_app_limited = false;
+                self.probe_retries = 0;
                 self.rate_bps = target;
             }
         } else {
@@ -818,7 +879,7 @@ impl RateController {
                         if (loss_overshoot || queue_overshoot)
                             && let Some(delivered) = recent_delivery
                         {
-                            self.reset_bandwidth(now, delivered);
+                            self.reset_bandwidth(now, delivered, rtt);
                             self.uncapped_bps = self.max_bandwidth() / (1.0 - self.random_loss());
                         }
                         let target = self.uncapped_bps.min(self.ceiling_bps);
@@ -829,6 +890,7 @@ impl RateController {
                         self.phase_start_pn = Some(next_pn);
                         self.phase_rate = (0.0, 0);
                         self.phase_app_limited = false;
+                        self.probe_retries = 0;
                         self.queue_holdoff_pn = next_pn;
                         self.probe_again = false;
                         self.after_startup = true;
@@ -871,6 +933,7 @@ impl RateController {
                     self.phase_start_pn = Some(next_pn);
                     self.phase_rate = (0.0, 0);
                     self.phase_app_limited = false;
+                    self.probe_retries = 0;
                 }
                 let elapsed = now.duration_since(self.cycle_start);
                 self.phase_app_limited |= app_limited;
@@ -903,17 +966,49 @@ impl RateController {
                     } else if gain > 1.0 && !self.phase_app_limited {
                         self.sender_limited = false;
                     }
+                    // A probe cut short by a lack of data is repeated if no probe was measured
+                    // for a whole cycle (or since startup): warm transfers last about one gain
+                    // cycle, and probes kept falling on their ends, unmeasured (Linux: the
+                    // estimate stayed at 2.9 Gbit/s for a whole session with a client that
+                    // takes 5). Repeating every cut probe added probes behind a full 1 Gbit/s
+                    // link (simulated overflow 1.9 -> 2.5%).
+                    let cycle = phase * PROBE_GAINS.len() as u32;
+                    if gain > 1.0 && !self.phase_app_limited {
+                        self.probe_measured_at = Some(now);
+                    }
+                    let retry = gain > 1.0
+                        && self.phase_app_limited
+                        && self.probe_retries < MAX_PROBE_RETRIES
+                        && self
+                            .probe_measured_at
+                            .is_none_or(|at| now.duration_since(at) >= cycle);
+                    // A probe that fell short of its rate because the sender ran out of data
+                    // queued little, and the gap emptied the rest: a drain after it only
+                    // underfed the path (Linux: warm transfers began at 0.75x of the estimate
+                    // for 100 ms, the probe having fallen on the previous transfer's end).
+                    let nothing_to_drain = gain > 1.0
+                        && self.phase_app_limited
+                        && self.phase_start_pn.is_some_and(|start_pn| {
+                            self.fell_short(start_pn, next_pn, elapsed) != Some(false)
+                        });
                     self.phase_start_pn = Some(next_pn);
                     self.phase_rate = (0.0, 0);
                     self.phase_app_limited = false;
                     // After startup's drain, two cruise phases (enough to compare a probe with)
                     // instead of six: if startup ended too early, probing starts 400 ms sooner.
-                    self.cycle_index =
+                    self.cycle_index = if retry {
+                        self.probe_retries += 1;
+                        0
+                    } else {
+                        self.probe_retries = 0;
                         if self.cycle_index == 1 && std::mem::take(&mut self.after_startup) {
                             PROBE_GAINS.len() - 2
+                        } else if nothing_to_drain {
+                            2
                         } else {
                             (self.cycle_index + 1) % PROBE_GAINS.len()
-                        };
+                        }
+                    };
                     self.cycle_start = now;
                 }
                 // At the configured maximum the path takes more than the sender may send:
@@ -2009,6 +2104,43 @@ mod tests {
         }
     }
 
+    /// Diagnostics: receivers that stall, with and without random loss. Random loss does not
+    /// change the overflow (the drain phases' loss stays the random floor); long stalls
+    /// overflow whatever the loss, since the bandwidth estimate follows the stall-free peaks.
+    /// `cargo test -p transport --lib print_receiver_stalls -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn print_receiver_stalls() {
+        let long = Path {
+            capacity_bps: 4e9,
+            stall_every: 20,
+            stall_steps: 4,
+            ..STALLING_RECEIVER
+        };
+        let paths: [(&str, &Path); 2] = [
+            ("6G stalling 20 of 100 ms", &STALLING_RECEIVER),
+            ("4G stalling 40 of 200 ms", &long),
+        ];
+        for (name, path) in paths {
+            for loss in [0.0, 0.02] {
+                let s = simulate(
+                    adaptive(10_000_000_000),
+                    path,
+                    Duration::from_secs(20),
+                    Duration::from_secs(10),
+                    |_| loss,
+                );
+                println!(
+                    "{name:<26} loss {loss:.2}: overflow {:>5.2}%  delivered {:.3}G  random {:.4}  rate {:.3}G",
+                    s.overflow / s.sent * 100.0,
+                    s.delivered_bps / 1e9,
+                    s.random_loss,
+                    s.mean_rate_bps / 1e9
+                );
+            }
+        }
+    }
+
     /// Diagnostics: startup exits under 1 ms outages.
     /// `cargo test -p transport --lib print_startup_under_outages -- --ignored --nocapture`
     #[test]
@@ -2054,6 +2186,81 @@ mod tests {
         );
         assert!(outcome.delivered_bps > 0.8 * 3e9, "{outcome:?}");
         assert!(outcome.overflow / outcome.sent < 0.01, "{outcome:?}");
+    }
+
+    #[test]
+    fn probes_cut_by_gaps_are_repeated() {
+        // As above, in transfers about as long as a gain cycle with 100 ms gaps: for some
+        // transfer lengths every probe falls on a transfer's end, unmeasured, and the estimate
+        // stayed at the old capacity (Linux: 2.9 Gbit/s for a whole session with a client that
+        // takes 5). Repeated after the gap, the probe catches up.
+        for idle_every in 76..=92 {
+            let path = Path {
+                capacity_bps: 1e9,
+                raise_at: 300,
+                raised_bps: 3e9,
+                idle_every,
+                idle_steps: 10,
+                ..DEEP_QUEUE
+            };
+            let outcome = simulate(
+                adaptive(10_000_000_000),
+                &path,
+                Duration::from_millis(7000),
+                Duration::from_millis(1500),
+                |_| 0.0,
+            );
+            // Without the repeat, 3 of these 17 transfer lengths ended at 0.51-0.69 of the
+            // possible rate; with it, all at 0.97 or more.
+            let busy = (idle_every - 10) as f64 / idle_every as f64;
+            assert!(
+                outcome.delivered_bps > 0.8 * 3e9 * busy,
+                "idle_every {idle_every}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resets_keep_what_was_delivered() {
+        // A client taking 5 Gbit/s behind an 8 MiB buffer that stalls 50 ms every 500 ms (4.5
+        // on average), in transfers with gaps: a stall builds the queue, so the reset that
+        // follows measured the stalled window and set the estimate far below the client
+        // (Linux: 2.0–2.7 Gbit/s with a client taking 3–5). For a fountain code the stalls'
+        // overflow costs only discarded packets; pacing below the client costs throughput.
+        let path = Path {
+            capacity_bps: 5e9,
+            queue_packets: 6000.0,
+            stall_every: 50,
+            stall_steps: 5,
+            ..BOTTLENECK
+        };
+        // Steady state, without and with gaps: 0.976 and 0.980 of the client's average when
+        // resets took the latest window, 0.998 and 1.004 with the best of the last three.
+        // (The stalls overflow ~9.6% at any rate near the average: 50 ms at 4.5 Gbit/s is
+        // three times the buffer.)
+        for (idle_every, idle_steps) in [(0, 0), (60, 8)] {
+            let path = Path {
+                idle_every,
+                idle_steps,
+                ..path
+            };
+            let outcome = simulate(
+                adaptive(10_000_000_000),
+                &path,
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                |_| 0.0,
+            );
+            let busy = if idle_every > 0 {
+                (idle_every - idle_steps) as f64 / idle_every as f64
+            } else {
+                1.0
+            };
+            assert!(
+                outcome.delivered_bps > 0.99 * 4.5e9 * busy,
+                "gaps {idle_every}/{idle_steps}: {outcome:?}"
+            );
+        }
     }
 
     #[test]
@@ -2452,6 +2659,7 @@ mod tests {
             entry("base_delays", &controller.base_delays),
             entry("recent_delays", &controller.recent_delays),
             entry("delivery_history", &controller.delivery_history),
+            entry("delivery_windows", &controller.delivery_windows),
             entry("bandwidth_samples", &controller.bandwidth_samples),
             entry("loss_samples", &controller.loss_samples),
             entry("pending_phases", &controller.pending_phases),

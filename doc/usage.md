@@ -108,6 +108,7 @@ holds shared helpers). They take the same options, as `-Name` and `--name` respe
 |---|---|---|
 | `scripts\bench-matrix.ps1` | `scripts/bench-matrix.sh` | `bench` over a matrix of emulated paths |
 | `scripts\bench-crypto.ps1` | `scripts/bench-crypto.sh` | cost of the AEAD and the permutation (below) |
+| `scripts\trace-bench.ps1` | `scripts/trace-bench.sh` | one scenario with the rate-controller and emulator logs, summarized per transfer (diagnosis) |
 | `scripts\remote-server.ps1` | `scripts/remote-server.sh` | server side of a two-machine benchmark |
 | `scripts\remote-bench.ps1` | `scripts/remote-bench.sh` | client side of a two-machine benchmark |
 

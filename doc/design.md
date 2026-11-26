@@ -255,9 +255,9 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     now 1 of 20 (three consecutive slices hit by outages look like overflow). With fewer than
     4 slices (round trips under ~40 ms) the total decides. A standing queue also ends startup,
     in a round without bandwidth growth (see "Standing queue" below), and both overshoot exits
-    reset the bandwidth estimate to the delivery rate of the last max(RTT, 100 ms). Probing
-    then starts with a drain phase and two cruise phases (instead of six) before the first
-    probe.
+    reset the bandwidth estimate to what was demonstrably delivered (see "Resets" below).
+    Probing then starts with a drain phase and two cruise phases (instead of six) before the
+    first probe.
   * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 100 ms)) around
     the windowed maximum delivery rate (window max(10·RTT, 500 ms)). Once the target reaches
     the configured maximum, the sender paces at the maximum in every phase: a probe could not
@@ -278,7 +278,15 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     transfers delivered far below the capacity, the next probe "paid off" against it, and
     behind a full 1 Gbit/s link on Windows the observed loss doubled (3.3 → 6.8%, 10
     standing-queue drains in one 4-transfer run; with the rule 1.8–2.6% per warm transfer and
-    no drains, against 2.4–2.7% before the probing changes).
+    no drains, against 2.4–2.7% before the probing changes). A probe cut short that way is
+    repeated (up to 3 times in a row) if no probe was measured for a whole cycle or since
+    startup: warm transfers last about one cycle, and on Linux every probe of a session fell on
+    a transfer's end, leaving the estimate at 2.9 Gbit/s for a client that takes 5. In the
+    simulator (transfers of 0.76–0.92 s with 100 ms gaps, capacity raised from 1 to 3 Gbit/s),
+    3 of 17 transfer lengths stayed at 0.51–0.69 of the possible rate without the repeat, all
+    reach 0.97 with it (`probes_cut_by_gaps_are_repeated`). Repeating every cut probe added
+    probes behind a full link (simulated overflow with gaps at 1 Gbit/s 1.86 → 2.51%); with the
+    cycle condition it stays at 1.86%.
   * **Bandwidth samples** span max(RTT, 100 ms) of receiver time (25 ms in startup, for fast
     growth), and phases last as long, so a probe is not averaged away with the drain after it.
     Per-report samples (~10 ms) varied by tens of percent with timestamp noise, and a receiver
@@ -298,8 +306,8 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     over 10 s is the delay without a queue; the excess, as minimum over the last
     max(100 ms, RTT/2) (against jitter and the backlog of brief receiver stalls, which clears
     again), is the standing queue. Above 10 ms (above emulated jitter of ±5 ms, below what an
-    8 MiB receive buffer holds at 5 Gbit/s), the bandwidth estimate is reset to the delivery
-    rate of the last max(RTT, 100 ms) and the sender paces at 0.75× until the queue is gone
+    8 MiB receive buffer holds at 5 Gbit/s), the bandwidth estimate is reset to what was
+    demonstrably delivered (see "Resets") and the sender paces at 0.75× until the queue is gone
     (queue ÷ 0.25, at most max(500 ms, 4·RTT)); the next decision waits for reports on packets
     sent after the drain. It is a reset, not a ceiling: a false alarm costs only the
     estimate's samples. (A first version set a ceiling and, in a simulation with ±5 ms delay
@@ -311,6 +319,22 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     2 Gbit/s path for a whole transfer), and a delay sample needs a report whose newest packet
     number advanced since the previous report (reports before the first packet carry 0, which
     may be sent only later and faked a minimum 36 ms too low, i.e. a permanent queue).
+  * **Resets: throughput first.** For a fountain code, sending somewhat above what the path or
+    the receiver takes costs only discarded packets; sending below it costs throughput. So a
+    reset (startup overshoot, standing queue) lowers the estimate only to what was
+    demonstrably delivered: the best of the latest delivery window and the last 3 consecutive
+    windows of max(RTT, 100 ms) without idle time (`demonstrated_delivery`). Resets to the
+    latest window alone landed far below the client on Linux: a startup exit at 2.68 Gbit/s
+    after a window at 4.04 (the client takes ~5; that session then ran all its transfers at
+    2.5–2.65), queue resets to 1.90–2.57 with the client delivering 2.9–3.6. A stall builds the
+    queue, so the reset that follows measures the stalled window. Simulated (a 5 Gbit/s
+    client stalling 50 ms per 500 ms, 8 MiB buffer): 0.976 → 0.998 of the client's average
+    delivered (`resets_keep_what_was_delivered`), and on the other simulated paths no less
+    delivered and mostly less overflow (1 Gbit/s bottleneck 1.14 → 0.77%; 1.48 → 1.86% only
+    with drifting delay).
+    Likewise, after a probe that fell short of its rate because the sender ran out of data
+    (a transfer's end), the drain phase is skipped: the gap emptied whatever the probe queued,
+    and the next transfer began at 0.75× of the estimate for 100 ms.
   * **Sender-limited.** Once the estimate is accurate, a sender whose own speed (CPU) is the
     limit paces at about that speed: drain phases at 0.75× and cruise phases at exactly the
     estimate (which the sender's speed varies around) slowed it for nothing. On Windows the
@@ -561,7 +585,55 @@ reproduced on Windows with a 2 Gbit/s bottleneck and a 15 MB queue (`--delay 25m
 2.10–2.26 Gbit/s on the 2.0 link, startup up to 4.5 Gbit/s, the loss-based ceiling never set.
 With the queue-delay limit and windowed bandwidth samples: 4.4 / 0 / 0% (beyond K 2.87 / 1.08 /
 0.21% instead of 4.75 / 4.22 / 2.56%), with 2% random loss 5.75 / 1.99 / 2.00%; only the first
-transfer's startup still overflows. Pending confirmation on the Linux machine.
+transfer's startup still overflows.
+
+On Linux, with the queue-delay limit, windowed samples and the outage changes (`bench-matrix.sh`,
+8 coding threads; receive-buffer drops in % of the packets sent, before → after): 100 ms RTT
+with 2% loss 6.0 → 1.10%, with 10% loss 0.5 → 0.25%, 1 ms outages 0.35 → 0%, correlated jitter
+1.05 → 0%, independent ±5 ms jitter 13.3 → **6.78%** (observed loss 8.77% for 2% configured,
+beyond K 4.08%; Windows 0.64%). The bottlenecks and the deep queue behave as on Windows
+(observed loss 2.71 / 4.52 / 0.68%, no receive-buffer drops). With 16 coding threads the drops
+rise again (3.32 / 0.08 / 0.53 / 1.35 / 9.62%). `bench-crypto.sh` at 50 ms RTT: unprotected
+10.0% slower than full protection (17.1% with 16 coding threads), still bimodal: transfers at
+2.7–3.2 Gbit/s among others at 4.0–5.4. In the simulator, receiver stalls overflow whatever
+the random loss, and random loss does not hide the overflow (`print_receiver_stalls`).
+
+`scripts/trace-bench.sh` on Linux, 50 ms RTT, ±5 ms jitter, 2% loss, 2 runs × 4 transfers per
+variant (receive-buffer drops per transfer):
+
+| Variant | Drops per transfer | Mean | Backlog episodes ≥ 20 ms |
+|---|---|---|---|
+| as in the matrix | 0–11% | 4.1% | 0–3 per transfer, up to 50 ms |
+| `--no-reorder` (same jitter, delivery in order) | 0–1.2% | 0.25% | almost none |
+| `--coding-threads 4` | 0–14% | 7.3% | as above |
+| `--socket-buffer 16M` | 0% | 0% | still 0–2 per transfer, up to 41 ms |
+
+* Not the coding threads: with 4 instead of 7 it was no better. `bench` runs server and
+  client in one process, sharing one pool of 7–8 threads on 8 cores / 16 hardware threads.
+* Reordering makes the emulated client slower, and the backlogs are no single stalls: the
+  larger episodes span 10,000–76,000 late datagrams (up to ~250 ms of traffic) at 25–50 ms
+  lateness. The 16 MiB
+  buffer absorbs them; 8 MiB holds ~22 ms at 3 Gbit/s. The controller's queue estimate
+  (minimum over 100 ms) reaches its 10 ms limit only after the buffer is full, and in the
+  sender-limited mode the sender runs at its own speed (pacing 4.9–5.4 Gbit/s), above what the
+  client takes with reordering (~3). The drops then raise the loss estimate (to 4–11%), the
+  loss dispersion (from ~1 to 80–290) and the top-ups (up to 31,637 symbols per transfer
+  instead of ~400): up to 27% more packets for the client to process.
+* On Windows, the delivery thread's load (~290,000 datagrams per second; see "Network
+  emulation") is 47–52% of wall time without reordering and 57–65% with it: the delay line's
+  heap accounted for ~5 points (17–18% against 11–12% for the schedule; 13% with the timing
+  wheel that replaced it), and delivery itself (decryption, decoding) for ~8 (44–48% against
+  35–41%), which a real receiver of reordered datagrams pays too.
+* The bimodal unprotected runs: in the slow session, startup ended at 2.68 Gbit/s on drops
+  (the client takes ~5), and all three probes fell on transfer ends (each transfer finished
+  while the sender probed), unmeasured. The estimate stayed at 2.9–3.1 Gbit/s for the rest of
+  the session, the sender waited for the pacer 511–557 ms per transfer, and each transfer began
+  in a drain phase. Hence the probe retry (see "Probing again" in "Rate control").
+
+Open: the controller still reacts to a client's backlog only after ~100 ms (the queue filter),
+too late for an 8 MiB buffer at Gbit/s rates when the sender outruns the client. Possible next
+steps (not done): the client reports how full its receive buffer got (a protocol change), or
+a faster second queue rule (risks false alarms under ±5 ms jitter).
 
 ### Rate control under overflow
 
@@ -1060,8 +1132,14 @@ direction, so the control and data channels share loss, bottleneck queue and reo
   instead of queueing them without bound (see "Linux caveat").
 * `DelayLine`: a tokio task holding datagrams until their delivery time, ordered by (delivery
   time, sequence): datagrams in order go to a FIFO (without jitter, all of them), the rest to
-  a min-heap, and delivery merges both. (A heap alone cost a logarithmic, cache-unfriendly
-  step per datagram with ~20,000 waiting at 50 ms and Gbit/s rates.) Timers are
+  a timing wheel (100 µs slots; the earliest slot is sorted when it falls due, so the order
+  is exact), and delivery merges both. A min-heap took a logarithmic, cache-unfriendly step
+  per datagram with ~10,000 waiting under ±5 ms jitter at Gbit/s rates, on the emulated
+  client's delivery thread: 17–18% of its time against 13% with the wheel and 11–12% without
+  jitter (Windows, ~290,000 datagrams per second; `print_schedule_cost` measures 91 against
+  55 ns per datagram with warm caches). Bounded lines (the client's downlink) log their
+  delivery thread's load every 200 ms at debug level (`delivery thread load`: shares of wall
+  time in the schedule and in delivery). Timers are
   armed 1 ms early to offset tokio's rounding up to the next millisecond. On Windows,
   `TimerResolution` holds `timeBeginPeriod(1)` while emulation is active: measured tokio sleep
   lateness was ~13 ms with the default 15.6 ms tick and ~1.6 ms with 1 ms resolution.

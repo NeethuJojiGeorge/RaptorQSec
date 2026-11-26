@@ -61,8 +61,7 @@
 //! system timer resolution is raised to 1 ms while emulation is active ([`TimerResolution`]);
 //! otherwise timers would fire up to 15.6 ms late.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
@@ -645,24 +644,10 @@ struct Scheduled<T> {
     item: T,
 }
 
-impl<T> PartialEq for Scheduled<T> {
-    fn eq(&self, other: &Self) -> bool {
-        (self.at, self.sequence) == (other.at, other.sequence)
-    }
-}
-
-impl<T> Eq for Scheduled<T> {}
-
-impl<T> PartialOrd for Scheduled<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for Scheduled<T> {
-    // Reversed, so the `BinaryHeap` pops the earliest delivery first.
-    fn cmp(&self, other: &Self) -> Ordering {
-        (other.at, other.sequence).cmp(&(self.at, self.sequence))
+impl<T> Scheduled<T> {
+    /// Release order: delivery time, then admission order.
+    fn key(&self) -> (Instant, u64) {
+        (self.at, self.sequence)
     }
 }
 
@@ -730,38 +715,41 @@ const DELIVERY_BATCH: usize = 64;
 
 /// Datagrams waiting for their delivery time. Without jitter, delivery times arrive in order,
 /// and such datagrams go to a plain FIFO (constant time); only those that would break its
-/// order (jitter, reordering) go to the heap (logarithmic, and cache-unfriendly with the
-/// ~20,000 datagrams of 50 ms at Gbit/s rates). Delivery merges both by (time, sequence).
+/// order (jitter, reordering) go to a timing wheel (constant time on average). Delivery merges
+/// both by (time, sequence).
+///
+/// The wheel replaced a binary heap: with ±5 ms jitter nearly every datagram broke the FIFO's
+/// order, so ~10,000 datagrams sat in the heap at Gbit/s rates, each push and pop logarithmic
+/// and cache-unfriendly. The schedule runs on the emulated client's delivery thread, so the
+/// heap made the client itself slower with jitter: on Linux 4.1% receive-buffer drops against
+/// 0.25% with the same jitter without reordering (which kept the datagrams in the FIFO).
 struct Schedule<T> {
     fifo: VecDeque<Scheduled<T>>,
-    heap: BinaryHeap<Scheduled<T>>,
+    wheel: Wheel<T>,
 }
 
 impl<T> Schedule<T> {
     fn new() -> Schedule<T> {
         Schedule {
             fifo: VecDeque::new(),
-            heap: BinaryHeap::new(),
+            wheel: Wheel::new(Instant::now()),
         }
     }
 
     fn push(&mut self, item: Scheduled<T>) {
-        let in_order = self
-            .fifo
-            .back()
-            .is_none_or(|last| (item.at, item.sequence) >= (last.at, last.sequence));
+        let in_order = self.fifo.back().is_none_or(|last| item.key() >= last.key());
         if in_order {
             self.fifo.push_back(item);
         } else {
-            self.heap.push(item);
+            self.wheel.push(item);
         }
     }
 
     /// Earliest delivery time, if any datagram is waiting.
-    fn next_at(&self) -> Option<Instant> {
-        let fifo = self.fifo.front().map(|item| (item.at, item.sequence));
-        let heap = self.heap.peek().map(|item| (item.at, item.sequence));
-        match (fifo, heap) {
+    fn next_at(&mut self) -> Option<Instant> {
+        let fifo = self.fifo.front().map(Scheduled::key);
+        let wheel = self.wheel.peek().map(Scheduled::key);
+        match (fifo, wheel) {
             (Some(a), Some(b)) => Some(a.min(b).0),
             (a, b) => a.or(b).map(|(at, _)| at),
         }
@@ -769,23 +757,118 @@ impl<T> Schedule<T> {
 
     /// Removes the earliest datagram if it is due at `now`.
     fn pop_due(&mut self, now: Instant) -> Option<Scheduled<T>> {
-        let fifo = self.fifo.front().map(|item| (item.at, item.sequence));
-        let heap = self.heap.peek().map(|item| (item.at, item.sequence));
-        let from_fifo = match (fifo, heap) {
+        let fifo = self.fifo.front().map(Scheduled::key);
+        let wheel = self.wheel.peek().map(Scheduled::key);
+        let from_fifo = match (fifo, wheel) {
             (Some(a), Some(b)) => a <= b,
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => return None,
         };
-        let at = if from_fifo { fifo } else { heap }.expect("checked").0;
+        let at = if from_fifo { fifo } else { wheel }.expect("checked").0;
         if at > now {
             return None;
         }
         if from_fifo {
             self.fifo.pop_front()
         } else {
-            self.heap.pop()
+            self.wheel.pop()
         }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.fifo.len() + self.wheel.len + self.wheel.ready.len()
+    }
+}
+
+/// Width of a timing-wheel slot. Only a cost trade-off (datagrams per slot to sort against
+/// slots to step through): the order within a slot is exact.
+const WHEEL_SLOT: Duration = Duration::from_micros(100);
+
+/// Datagrams in slots of `WHEEL_SLOT` by delivery time. The earliest non-empty slot is sorted
+/// into `ready` when needed; datagrams for that slot or earlier that arrive later are inserted
+/// into `ready` in order (rare: only below the jitter's spread of one slot).
+struct Wheel<T> {
+    origin: Instant,
+    /// Slot number of `slots[0]`.
+    first: u64,
+    slots: VecDeque<Vec<Scheduled<T>>>,
+    /// Datagrams in `slots`.
+    len: usize,
+    /// The earliest datagrams (everything up to slot `ready_slot`), latest first.
+    ready: Vec<Scheduled<T>>,
+    ready_slot: u64,
+}
+
+impl<T> Wheel<T> {
+    fn new(origin: Instant) -> Wheel<T> {
+        Wheel {
+            origin,
+            first: 0,
+            slots: VecDeque::new(),
+            len: 0,
+            ready: Vec::new(),
+            ready_slot: 0,
+        }
+    }
+
+    fn slot_of(&self, at: Instant) -> u64 {
+        (at.saturating_duration_since(self.origin).as_nanos() / WHEEL_SLOT.as_nanos()) as u64
+    }
+
+    fn push(&mut self, item: Scheduled<T>) {
+        let slot = self.slot_of(item.at);
+        if !self.ready.is_empty() && slot <= self.ready_slot {
+            let key = item.key();
+            let position = self.ready.partition_point(|other| other.key() > key);
+            self.ready.insert(position, item);
+            return;
+        }
+        if self.len == 0 {
+            // Start afresh: after an idle period the old slot numbers are far behind.
+            self.slots.clear();
+            self.first = slot;
+        } else if slot < self.first {
+            for _ in slot..self.first {
+                self.slots.push_front(Vec::new());
+            }
+            self.first = slot;
+        }
+        let index = (slot - self.first) as usize;
+        if self.slots.len() <= index {
+            self.slots.resize_with(index + 1, Vec::new);
+        }
+        self.slots[index].push(item);
+        self.len += 1;
+    }
+
+    /// Moves the earliest non-empty slot into `ready` if that is empty.
+    fn refill(&mut self) {
+        if !self.ready.is_empty() || self.len == 0 {
+            return;
+        }
+        while let Some(mut slot) = self.slots.pop_front() {
+            self.first += 1;
+            if !slot.is_empty() {
+                self.len -= slot.len();
+                slot.sort_unstable_by_key(|item| std::cmp::Reverse(item.key()));
+                self.ready = slot;
+                self.ready_slot = self.first - 1;
+                return;
+            }
+        }
+    }
+
+    /// The earliest datagram.
+    fn peek(&mut self) -> Option<&Scheduled<T>> {
+        self.refill();
+        self.ready.last()
+    }
+
+    fn pop(&mut self) -> Option<Scheduled<T>> {
+        self.refill();
+        self.ready.pop()
     }
 }
 
@@ -819,6 +902,52 @@ fn pick_up<T>(pending: &mut UnboundedReceiver<Scheduled<T>>, schedule: &mut Sche
     open
 }
 
+/// Load of the emulated receiving application is logged this often (debug level).
+const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Wall time a bounded delay line's delivery loop spends on its schedule (taking datagrams in,
+/// releasing the due ones) and on delivering them (the receiving application's work), as
+/// shares of the elapsed time: shows whether the emulated client is near its limit and how much
+/// of it is the emulator's own work.
+struct LoadMeter {
+    since: Instant,
+    schedule: Duration,
+    deliver: Duration,
+    datagrams: u64,
+}
+
+impl LoadMeter {
+    fn new(now: Instant) -> LoadMeter {
+        LoadMeter {
+            since: now,
+            schedule: Duration::ZERO,
+            deliver: Duration::ZERO,
+            datagrams: 0,
+        }
+    }
+
+    fn add(&mut self, schedule: Duration, deliver: Duration, datagrams: u64, now: Instant) {
+        self.schedule += schedule;
+        self.deliver += deliver;
+        self.datagrams += datagrams;
+        let elapsed = now.duration_since(self.since);
+        if elapsed < LOAD_LOG_INTERVAL {
+            return;
+        }
+        if self.datagrams > 0 {
+            let percent = |part: Duration| part.as_secs_f64() * 100.0 / elapsed.as_secs_f64();
+            tracing::debug!(
+                busy_pct = format_args!("{:.0}", percent(self.schedule + self.deliver)),
+                schedule_pct = format_args!("{:.0}", percent(self.schedule)),
+                deliver_pct = format_args!("{:.0}", percent(self.deliver)),
+                datagrams = self.datagrams,
+                "delivery thread load"
+            );
+        }
+        *self = LoadMeter::new(now);
+    }
+}
+
 async fn deliver_loop<T>(
     mut pending: UnboundedReceiver<Scheduled<T>>,
     link: Arc<Mutex<Link>>,
@@ -833,7 +962,10 @@ async fn deliver_loop<T>(
     let mut late = 0u64;
     let mut max_lateness = Duration::ZERO;
     let mut last_late_log = Instant::now();
+    // The receiving application's load (bounded lines only: the emulated client).
+    let mut load = receive_buffer.map(|_| LoadMeter::new(Instant::now()));
     loop {
+        let started = Instant::now();
         if open {
             open = pick_up(&mut pending, &mut schedule);
         }
@@ -851,7 +983,9 @@ async fn deliver_loop<T>(
         if dropped > 0 {
             link.lock().unwrap().stats.receive_drops += dropped;
         }
+        let scheduled = Instant::now();
         // The receiver takes a batch, then new arrivals are taken in again.
+        let mut delivered = 0u64;
         for _ in 0..DELIVERY_BATCH {
             let Some(item) = arrived.pop_front() else {
                 break;
@@ -863,6 +997,11 @@ async fn deliver_loop<T>(
                 max_lateness = max_lateness.max(lateness);
             }
             deliver(item.item);
+            delivered += 1;
+        }
+        if let Some(load) = &mut load {
+            let done = Instant::now();
+            load.add(scheduled - started, done - scheduled, delivered, done);
         }
         if late > 0 && (arrived.is_empty() || last_late_log.elapsed() >= Duration::from_secs(1)) {
             tracing::debug!(
@@ -1576,10 +1715,10 @@ mod tests {
     }
 
     #[test]
-    fn schedule_releases_in_time_order_from_fifo_and_heap() {
+    fn schedule_releases_in_time_order_from_fifo_and_wheel() {
         let base = Instant::now();
         let mut schedule = Schedule::new();
-        // In order (FIFO), then out of order (heap), then in order again.
+        // In order (FIFO), then out of order (wheel), then in order again.
         let times = [0u64, 2, 4, 1, 3, 6, 5, 6];
         for (sequence, &ms) in times.iter().enumerate() {
             schedule.push(Scheduled {
@@ -1589,7 +1728,7 @@ mod tests {
                 item: sequence,
             });
         }
-        assert!(!schedule.heap.is_empty() && !schedule.fifo.is_empty());
+        assert!(schedule.wheel.len > 0 && !schedule.fifo.is_empty());
         assert_eq!(schedule.next_at(), Some(base));
         // Nothing beyond `now` is released.
         let mut released = Vec::new();
@@ -1603,6 +1742,140 @@ mod tests {
         // Equal times keep the admission order.
         assert_eq!(released, [0, 3, 1, 4, 2, 6, 5, 7]);
         assert_eq!(schedule.next_at(), None);
+    }
+
+    /// Cost per datagram of the schedule against the binary heap it replaced, at 400,000
+    /// datagrams per second (~4.5 Gbit/s) with ±5 ms jitter: 55 against 91 ns. Caches stay
+    /// warm here; on the client's delivery thread, between decryption and decoding, the
+    /// schedule's share fell from 17–18% to 13% (~0.15 µs per datagram).
+    /// `cargo test --release -p transport --lib print_schedule_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn print_schedule_cost() {
+        struct HeapItem(Scheduled<Vec<u8>>);
+        impl PartialEq for HeapItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.key() == other.0.key()
+            }
+        }
+        impl Eq for HeapItem {}
+        impl PartialOrd for HeapItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for HeapItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.0.key().cmp(&self.0.key())
+            }
+        }
+        let count = 2_000_000u64;
+        let mut rng = StdRng::seed_from_u64(1);
+        let base = Instant::now();
+        let times: Vec<Instant> = (0..count)
+            .map(|i| {
+                base + Duration::from_nanos(i * 2500)
+                    + Duration::from_micros(rng.random_range(20_000..=30_000))
+            })
+            .collect();
+        let replay = |push: &mut dyn FnMut(Scheduled<Vec<u8>>),
+                      pop: &mut dyn FnMut(Instant) -> usize| {
+            let started = Instant::now();
+            let mut released = 0;
+            for (i, &at) in times.iter().enumerate() {
+                push(Scheduled {
+                    at,
+                    sequence: i as u64,
+                    len: 1400,
+                    item: Vec::new(),
+                });
+                // Release what is due every 400 arrivals (1 ms).
+                if i % 400 == 399 {
+                    released += pop(base + Duration::from_nanos(i as u64 * 2500));
+                }
+            }
+            released += pop(base + Duration::from_secs(3600));
+            assert_eq!(released as u64, count);
+            started.elapsed().as_nanos() as f64 / count as f64
+        };
+        let schedule = std::cell::RefCell::new(Schedule::new());
+        let wheel_ns = replay(&mut |item| schedule.borrow_mut().push(item), &mut |now| {
+            let mut schedule = schedule.borrow_mut();
+            let mut n = 0;
+            while schedule.pop_due(now).is_some() {
+                n += 1;
+            }
+            n
+        });
+        let heap = std::cell::RefCell::new(std::collections::BinaryHeap::new());
+        let heap_ns = replay(
+            &mut |item| heap.borrow_mut().push(HeapItem(item)),
+            &mut |now| {
+                let mut heap = heap.borrow_mut();
+                let mut n = 0;
+                while heap.peek().is_some_and(|item| item.0.at <= now) {
+                    heap.pop();
+                    n += 1;
+                }
+                n
+            },
+        );
+        println!(
+            "per datagram: schedule (FIFO + wheel) {wheel_ns:.0} ns, binary heap {heap_ns:.0} ns"
+        );
+    }
+
+    #[test]
+    fn schedule_matches_a_sorted_reference_under_jitter_and_gaps() {
+        // Arrivals every few microseconds with ±5 ms of jitter (mostly into the wheel), some
+        // far behind the earliest waiting datagram (into the sorted `ready` slot), idle gaps of
+        // seconds, and releases at advancing times: every release must be the earliest due
+        // datagram by (time, sequence), as a full sort would give.
+        let mut rng = StdRng::seed_from_u64(5);
+        let base = Instant::now();
+        let mut schedule = Schedule::new();
+        let mut reference: Vec<(Instant, u64)> = Vec::new();
+        let mut now = base;
+        let mut sequence = 0u64;
+        for round in 0..400 {
+            if round % 100 == 99 {
+                now += Duration::from_secs(3);
+            }
+            for _ in 0..rng.random_range(0..200) {
+                now += Duration::from_micros(rng.random_range(0..8));
+                let jitter = if rng.random_bool(0.02) {
+                    -8000
+                } else {
+                    rng.random_range(-5000i64..=5000)
+                };
+                let at = now + Duration::from_micros((25_000 + jitter) as u64);
+                schedule.push(Scheduled {
+                    at,
+                    sequence,
+                    len: 1,
+                    item: sequence,
+                });
+                reference.push((at, sequence));
+                sequence += 1;
+            }
+            now += Duration::from_micros(rng.random_range(0..3000));
+            reference.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(schedule.next_at(), reference.last().map(|&(at, _)| at));
+            while let Some(item) = schedule.pop_due(now) {
+                let expected = reference.pop().expect("reference has it");
+                assert_eq!((item.at, item.item), expected, "round {round}");
+            }
+            assert!(reference.last().is_none_or(|&(at, _)| at > now));
+            assert_eq!(schedule.len(), reference.len());
+        }
+        while let Some(item) = schedule.pop_due(now + Duration::from_secs(60)) {
+            reference.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!((item.at, item.item), reference.pop().unwrap());
+        }
+        assert!(reference.is_empty());
+        // After the idle period the wheel started afresh instead of stepping through seconds
+        // of empty slots.
+        assert!(schedule.wheel.slots.len() < 1000);
     }
 
     #[tokio::test(flavor = "current_thread")]
