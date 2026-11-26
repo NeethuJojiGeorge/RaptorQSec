@@ -192,6 +192,63 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// CPU time, context switches and page faults of the calling thread so far (Linux only), for
+/// diagnostics: a thread that is slow while busy either computes slowly (CPU time close to its
+/// busy time) or waits (CPU time well below it: locks, page faults, preemption).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadUsage {
+    pub cpu: Duration,
+    /// Switches away while waiting (sleeping, blocked on a lock or I/O).
+    pub voluntary_switches: u64,
+    /// Switches away because the scheduler preempted it.
+    pub involuntary_switches: u64,
+    pub minor_faults: u64,
+}
+
+impl ThreadUsage {
+    /// The calling thread's usage so far (`None` other than on Linux).
+    pub fn now() -> Option<ThreadUsage> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage writes one `rusage` through the pointer, which is valid for
+            // that; the value is only read when the call succeeded.
+            let usage = unsafe {
+                if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) != 0 {
+                    return None;
+                }
+                usage.assume_init()
+            };
+            let time = |t: libc::timeval| {
+                Duration::from_secs(t.tv_sec.max(0) as u64)
+                    + Duration::from_micros(t.tv_usec.max(0) as u64)
+            };
+            Some(ThreadUsage {
+                cpu: time(usage.ru_utime) + time(usage.ru_stime),
+                voluntary_switches: usage.ru_nvcsw.max(0) as u64,
+                involuntary_switches: usage.ru_nivcsw.max(0) as u64,
+                minor_faults: usage.ru_minflt.max(0) as u64,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Usage between `earlier` and this measurement.
+    pub fn since(&self, earlier: &ThreadUsage) -> ThreadUsage {
+        ThreadUsage {
+            cpu: self.cpu.saturating_sub(earlier.cpu),
+            voluntary_switches: self
+                .voluntary_switches
+                .saturating_sub(earlier.voluntary_switches),
+            involuntary_switches: self
+                .involuntary_switches
+                .saturating_sub(earlier.involuntary_switches),
+            minor_faults: self.minor_faults.saturating_sub(earlier.minor_faults),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

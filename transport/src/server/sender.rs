@@ -31,6 +31,7 @@ use crate::layout::BlockLayout;
 use crate::object::ObjectSource;
 use crate::rate::{Pacer, RateConfig, RateController};
 use crate::udp::{DataSocket, MAX_SEND_BATCH_BYTES};
+use crate::util::ThreadUsage;
 use crate::wire::control::{DEFAULT_EARLY_PACKETS, SessionStats, TransferFeedback};
 use crate::wire::packet::{
     DATA_PREFIX_LEN, DataPrefix, HEADER_LEN, Header, PacketType, data_packet_len, seal_packet,
@@ -758,6 +759,7 @@ impl SessionSender {
                     session_idle_tail_at_start: self.counters.idle_tail,
                     session_paced_at_start: self.counters.paced,
                     session_overload_drops_at_start: self.counters.receiver_overload_drops,
+                    thread_usage_at_start: ThreadUsage::now(),
                     ..TransferCounters::default()
                 },
                 packets_sent: 0,
@@ -1254,7 +1256,17 @@ impl SessionSender {
 
     fn log_completion(&self, transfer_id: u32, state: &TransferState) {
         let counters = &state.counters;
+        // The sender thread's usage over the transfer (zero where it is not measured): CPU
+        // time well below `elapsed_ms - idle_ms - paced_ms` means it waited while sending.
+        let usage = ThreadUsage::now()
+            .zip(counters.thread_usage_at_start)
+            .map(|(now, then)| now.since(&then))
+            .unwrap_or_default();
         tracing::debug!(
+            thread_cpu_ms = usage.cpu.as_millis() as u64,
+            thread_voluntary_switches = usage.voluntary_switches,
+            thread_involuntary_switches = usage.involuntary_switches,
+            thread_minor_faults = usage.minor_faults,
             transfer_id,
             elapsed_ms = state.started.elapsed().as_millis() as u64,
             packets_sent = state.packets_sent,
@@ -1327,6 +1339,8 @@ struct TransferCounters {
     session_idle_tail_at_start: Duration,
     session_paced_at_start: Duration,
     session_overload_drops_at_start: u64,
+    /// The sender thread's CPU time, context switches and page faults at the start (Linux).
+    thread_usage_at_start: Option<ThreadUsage>,
 }
 
 impl SessionSender {

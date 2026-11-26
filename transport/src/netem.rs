@@ -67,6 +67,7 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::util::{format_bytes, format_duration, format_rate, parse_duration};
+use crate::util::{ThreadUsage, format_bytes, format_duration, format_rate, parse_duration};
 
 /// Default bottleneck queue limit in datagrams (netem's default `limit`).
 pub const DEFAULT_QUEUE_LIMIT: usize = 1000;
@@ -694,7 +695,7 @@ impl<T: Send + 'static> DelayLine<T> {
     /// buffer), as a real receiver learns from kernel receive timestamps.
     pub fn spawn_with_task(
         link: Arc<Mutex<Link>>,
-        receive_buffer: Option<usize>,
+        receive_buffer: Option<ReceiveBuffer>,
         deliver: impl FnMut(T, Duration) + Send + 'static,
     ) -> (DelayLine<T>, tokio::task::JoinHandle<()>) {
         let (queue, pending) = unbounded_channel();
@@ -912,6 +913,15 @@ fn pick_up<T>(pending: &mut UnboundedReceiver<Scheduled<T>>, schedule: &mut Sche
     open
 }
 
+/// A receive buffer in front of a delay line's receiver ([`DelayLine::spawn_with_task`]).
+pub struct ReceiveBuffer {
+    /// Capacity in bytes.
+    pub bytes: usize,
+    /// Accumulates the nanoseconds the delivery loop is busy (its schedule and `deliver`): the
+    /// receiver's work on its thread, from which it measures how fast it can process.
+    pub busy_ns: Arc<AtomicU64>,
+}
+
 /// Load of the emulated receiving application is logged this often (debug level).
 const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -919,11 +929,16 @@ const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
 /// releasing the due ones) and on delivering them (the receiving application's work), as
 /// shares of the elapsed time: shows whether the emulated client is near its limit and how much
 /// of it is the emulator's own work.
+///
+/// On Linux it also logs the thread's CPU time, context switches and page faults over the same
+/// interval: CPU time well below the busy time means the thread waited while busy (on a lock,
+/// a page fault, or for a CPU) instead of computing.
 struct LoadMeter {
     since: Instant,
     schedule: Duration,
     deliver: Duration,
     datagrams: u64,
+    usage: Option<ThreadUsage>,
 }
 
 impl LoadMeter {
@@ -933,6 +948,7 @@ impl LoadMeter {
             schedule: Duration::ZERO,
             deliver: Duration::ZERO,
             datagrams: 0,
+            usage: ThreadUsage::now(),
         }
     }
 
@@ -946,13 +962,29 @@ impl LoadMeter {
         }
         if self.datagrams > 0 {
             let percent = |part: Duration| part.as_secs_f64() * 100.0 / elapsed.as_secs_f64();
-            tracing::debug!(
-                busy_pct = format_args!("{:.0}", percent(self.schedule + self.deliver)),
-                schedule_pct = format_args!("{:.0}", percent(self.schedule)),
-                deliver_pct = format_args!("{:.0}", percent(self.deliver)),
-                datagrams = self.datagrams,
-                "delivery thread load"
-            );
+            let usage = ThreadUsage::now()
+                .zip(self.usage)
+                .map(|(now, then)| now.since(&then));
+            match usage {
+                Some(usage) => tracing::debug!(
+                    busy_pct = format_args!("{:.0}", percent(self.schedule + self.deliver)),
+                    schedule_pct = format_args!("{:.0}", percent(self.schedule)),
+                    deliver_pct = format_args!("{:.0}", percent(self.deliver)),
+                    datagrams = self.datagrams,
+                    cpu_pct = format_args!("{:.0}", percent(usage.cpu)),
+                    voluntary_switches = usage.voluntary_switches,
+                    involuntary_switches = usage.involuntary_switches,
+                    minor_faults = usage.minor_faults,
+                    "delivery thread load"
+                ),
+                None => tracing::debug!(
+                    busy_pct = format_args!("{:.0}", percent(self.schedule + self.deliver)),
+                    schedule_pct = format_args!("{:.0}", percent(self.schedule)),
+                    deliver_pct = format_args!("{:.0}", percent(self.deliver)),
+                    datagrams = self.datagrams,
+                    "delivery thread load"
+                ),
+            }
         }
         *self = LoadMeter::new(now);
     }
@@ -961,9 +993,11 @@ impl LoadMeter {
 async fn deliver_loop<T>(
     mut pending: UnboundedReceiver<Scheduled<T>>,
     link: Arc<Mutex<Link>>,
-    receive_buffer: Option<usize>,
+    receive_buffer: Option<ReceiveBuffer>,
     mut deliver: impl FnMut(T, Duration),
 ) {
+    let busy_ns = receive_buffer.as_ref().map(|buffer| buffer.busy_ns.clone());
+    let receive_buffer = receive_buffer.map(|buffer| buffer.bytes);
     let mut schedule = Schedule::new();
     // Datagrams past their delivery time that `deliver` has not taken yet (the receive buffer).
     let mut arrived: VecDeque<Scheduled<T>> = VecDeque::new();
@@ -1012,6 +1046,9 @@ async fn deliver_loop<T>(
         if let Some(load) = &mut load {
             let done = Instant::now();
             load.add(scheduled - started, done - scheduled, delivered, done);
+            if let Some(busy_ns) = &busy_ns {
+                busy_ns.fetch_add((done - started).as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         if late > 0 && (arrived.is_empty() || last_late_log.elapsed() >= Duration::from_secs(1)) {
             tracing::debug!(
@@ -1700,8 +1737,12 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         // A receive buffer of 20 datagrams: a receiver that keeps up never fills it, even with
         // several datagrams falling due at once under jitter.
+        let buffer = ReceiveBuffer {
+            bytes: 2000,
+            busy_ns: Arc::new(AtomicU64::new(0)),
+        };
         let (line, _task) =
-            DelayLine::spawn_with_task(link.clone(), Some(2000), move |sent: Instant, _| {
+            DelayLine::spawn_with_task(link.clone(), Some(buffer), move |sent: Instant, _| {
                 let _ = tx.send((sent, Instant::now()));
             });
         for _ in 0..200 {
@@ -1890,9 +1931,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn receive_buffer_drops_what_a_slow_receiver_cannot_take() {
-        for (receive_buffer, delivered_count) in [(None, 100), (Some(1000), 10)] {
+        for (capacity, delivered_count) in [(None, 100), (Some(1000), 10)] {
             let link = Link::shared(LinkProfile::default());
             let (tx, mut rx) = unbounded_channel();
+            let busy_ns = Arc::new(AtomicU64::new(0));
+            let receive_buffer = capacity.map(|bytes| ReceiveBuffer {
+                bytes,
+                busy_ns: busy_ns.clone(),
+            });
             let (line, task) =
                 DelayLine::spawn_with_task(link.clone(), receive_buffer, move |i: u32, _| {
                     let _ = tx.send(i);
@@ -1913,6 +1959,8 @@ mod tests {
             let stats = link.lock().unwrap().stats();
             assert_eq!(stats.receive_drops, u64::from(100 - delivered_count));
             assert_eq!(stats.delivered(), u64::from(delivered_count));
+            // The receiver's busy time is measured behind a receive buffer.
+            assert_eq!(busy_ns.load(Ordering::Relaxed) > 0, capacity.is_some());
         }
     }
 }

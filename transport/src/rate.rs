@@ -782,6 +782,11 @@ impl RateController {
                     -1
                 },
                 delivered_mbps = (delivered_bps / 1e6) as u64,
+                cap_mbps = if self.cap_bps < self.config.max_bps as f64 {
+                    (self.cap_bps / 1e6) as i64
+                } else {
+                    -1
+                },
                 queue_ms = format_args!("{:.1}", self.queue_delay.as_secs_f64() * 1e3),
                 draining = self.queue_drain_until.is_some(),
                 random_loss = format_args!("{random_loss:.4}"),
