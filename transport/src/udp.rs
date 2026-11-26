@@ -21,6 +21,14 @@ use crate::util::format_bytes;
 pub const MAX_SEND_BATCH_BYTES: usize = 64_000;
 /// Default socket send/receive buffer size requested from the OS.
 pub const DEFAULT_SOCKET_BUFFER: usize = 8 << 20;
+/// Receive buffers per receive call, in bytes: as many messages as fit (2 with GRO's 64
+/// segments, the platform's maximum without). A receiver that is behind gets full batches,
+/// and a batch larger than the core's L2 cache is evicted before it is processed: on Linux,
+/// an overloaded client taking 32 GRO messages (~2.9 MB of buffers) per call spent 3.28 µs per
+/// stored symbol and 0.37 µs per datagram in the call, 3.18 and 0.29 with 2 messages
+/// (warm goodput 2.83 → 3.06 Gbit/s), while a client that keeps up gets small batches either
+/// way (design.md, "Overload").
+pub const RECV_BATCH_BYTES: usize = 256 << 10;
 /// Largest socket buffer requested. Sizes are C `int`s (a 3 GiB request wrapped to a negative
 /// value that Windows accepted and reported back as garbage), and Linux doubles requests
 /// internally.
@@ -196,6 +204,15 @@ impl DataSocket {
     }
 }
 
+/// Messages per receive call: `batch` up to the platform's `max`, or for 0 as many buffers of
+/// `buffer_size` bytes as fit in [`RECV_BATCH_BYTES`] (at least one).
+fn batch_count(buffer_size: usize, batch: usize, max: usize) -> usize {
+    match batch {
+        0 => (RECV_BATCH_BYTES / buffer_size).clamp(1, max),
+        batch => batch.min(max),
+    }
+}
+
 /// Reusable receive buffers sized for the platform's batching and coalescing limits.
 pub struct RecvBuffers {
     storage: Vec<Vec<u8>>,
@@ -204,8 +221,14 @@ pub struct RecvBuffers {
 
 impl RecvBuffers {
     pub fn new(socket: &DataSocket, max_datagram: usize) -> RecvBuffers {
-        let count = quinn_udp::BATCH_SIZE.max(1);
+        RecvBuffers::with_batch(socket, max_datagram, 0)
+    }
+
+    /// Buffers for up to `batch` messages per receive call, at most the platform's maximum;
+    /// 0 for as many as fit in [`RECV_BATCH_BYTES`].
+    pub fn with_batch(socket: &DataSocket, max_datagram: usize, batch: usize) -> RecvBuffers {
         let size = (max_datagram * socket.gro_segments()).clamp(max_datagram, 1 << 20);
+        let count = batch_count(size, batch, quinn_udp::BATCH_SIZE.max(1));
         RecvBuffers {
             storage: (0..count).map(|_| vec![0u8; size]).collect(),
             meta: vec![RecvMeta::default(); count],
@@ -245,4 +268,23 @@ pub fn is_transient_recv_error(error: &io::Error) -> bool {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_batches_stay_within_the_byte_budget() {
+        // Linux with GRO: 64 segments of 1400 bytes per buffer, 32 messages at most.
+        assert_eq!(batch_count(1400 * 64, 0, 32), 2);
+        // Without GRO a message holds one datagram: the platform's maximum fits.
+        assert_eq!(batch_count(1400, 0, 32), 32);
+        // A buffer larger than the budget still gets one message.
+        assert_eq!(batch_count(1 << 20, 0, 32), 1);
+        // Explicit values are capped by the platform's maximum.
+        assert_eq!(batch_count(1400 * 64, 8, 32), 8);
+        assert_eq!(batch_count(1400 * 64, 64, 32), 32);
+        assert_eq!(batch_count(1400, 0, 1), 1);
+    }
 }

@@ -360,11 +360,93 @@ const FEEDBACK_SLACK: Duration = Duration::from_millis(20);
 
 /// Number of final blocks of a transfer whose first budgets are sent within the last round
 /// trip at `rate_bps` (plus the interleaved set): top-ups for these cannot overlap with other
-/// blocks, so they get the tail margin.
-fn tail_block_count(rate_bps: f64, rtt: Duration, block_bytes: usize, interleave: usize) -> u64 {
+/// blocks, so they get the tail margin. `block_wire_bytes` is what sending one block's first
+/// budget takes (packets, not source bytes), and `rate_bps` should be what the sender
+/// achieves ([`SendSpeed`]): with the pacing rate (up to `--max-rate` while the sender's CPU is
+/// the limit) and source bytes, 256-symbol blocks at 100 ms RTT got the tail margin on 37–58%
+/// of each transfer instead of about a quarter, and that margin made up most of the symbols
+/// beyond K (3.3–5.6% of 4.0–6.1% at 10% loss).
+fn tail_block_count(rate_bps: f64, rtt: Duration, block_wire_bytes: f64, interleave: usize) -> u64 {
     let in_flight_bytes = rate_bps / 8.0 * (rtt + FEEDBACK_SLACK).as_secs_f64();
-    let blocks = (in_flight_bytes / block_bytes.max(1) as f64).ceil() as u64;
+    let blocks = (in_flight_bytes / block_wire_bytes.max(1.0)).ceil() as u64;
     blocks + interleave.max(1) as u64
+}
+
+/// Busy time per sample of [`SendSpeed`].
+const SEND_SPEED_SLOT: Duration = Duration::from_millis(10);
+/// Samples of [`SendSpeed`] kept: the speed covers the last ~160 ms of busy time.
+const SEND_SPEED_SLOTS: usize = 16;
+
+/// The sender's own sending speed: bytes sent per second of the time it spent sending or
+/// waiting for the pacer, over its last [`SEND_SPEED_SLOTS`] samples of [`SEND_SPEED_SLOT`]
+/// each. Time with nothing to send (idle) does not count, so the speed carries over from one
+/// transfer to the next. It equals the pacing rate while the pacer is the limit and is lower
+/// when the sender's CPU is.
+struct SendSpeed {
+    /// (bytes, busy time) of completed samples, oldest first.
+    samples: VecDeque<(u64, Duration)>,
+    bytes: u64,
+    busy: Duration,
+    /// Start of the current busy stretch, `None` while idle.
+    busy_since: Option<Instant>,
+}
+
+impl SendSpeed {
+    fn new() -> SendSpeed {
+        SendSpeed {
+            samples: VecDeque::with_capacity(SEND_SPEED_SLOTS),
+            bytes: 0,
+            busy: Duration::ZERO,
+            busy_since: None,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.busy_since.is_none()
+    }
+
+    /// The sender has something to send from `now` on.
+    fn resume(&mut self, now: Instant) {
+        self.busy_since.get_or_insert(now);
+    }
+
+    /// The sender has nothing to send from `now` on.
+    fn pause(&mut self, now: Instant) {
+        if let Some(since) = self.busy_since.take() {
+            self.busy += now.saturating_duration_since(since);
+        }
+    }
+
+    fn on_sent(&mut self, now: Instant, bytes: usize) {
+        self.bytes += bytes as u64;
+        let Some(since) = self.busy_since else {
+            return;
+        };
+        let busy = self.busy + now.saturating_duration_since(since);
+        if busy >= SEND_SPEED_SLOT {
+            if self.samples.len() == SEND_SPEED_SLOTS {
+                self.samples.pop_front();
+            }
+            self.samples.push_back((self.bytes, busy));
+            self.bytes = 0;
+            self.busy = Duration::ZERO;
+            self.busy_since = Some(now);
+        }
+    }
+
+    /// Bits per second, once at least two samples' worth of busy time has been measured.
+    fn bits_per_second(&self, now: Instant) -> Option<f64> {
+        let open = self
+            .busy_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        let (bytes, busy) = self
+            .samples
+            .iter()
+            .fold((self.bytes, self.busy + open), |(bytes, busy), &(b, t)| {
+                (bytes + b, busy + t)
+            });
+        (busy >= SEND_SPEED_SLOT * 2).then(|| bytes as f64 * 8.0 / busy.as_secs_f64())
+    }
 }
 
 /// Safety margin (in standard deviations) for the tail: the transfer completes without an
@@ -459,6 +541,8 @@ struct SessionSender {
     app_limited: bool,
     last_send_error: Option<Instant>,
     counters: SessionCounters,
+    /// What the sender achieves while it has something to send (sizes the tail).
+    send_speed: SendSpeed,
 }
 
 impl SessionSender {
@@ -510,6 +594,7 @@ impl SessionSender {
             app_limited: true,
             last_send_error: None,
             counters: SessionCounters::default(),
+            send_speed: SendSpeed::new(),
         }
     }
 
@@ -525,6 +610,7 @@ impl SessionSender {
                 self.flush();
                 self.app_limited = true;
                 let started = Instant::now();
+                self.send_speed.pause(started);
                 if !self.wait(IDLE_WAIT) {
                     break;
                 }
@@ -538,6 +624,9 @@ impl SessionSender {
                 continue;
             }
 
+            if self.send_speed.is_idle() {
+                self.send_speed.resume(Instant::now());
+            }
             let slot = self.pick_sendable();
             let packet_len = {
                 let block = self.blocks[slot].as_ref().expect("sendable slot is active");
@@ -904,14 +993,23 @@ impl SessionSender {
         // Blocks sent in the last round trip of a transfer cannot have their top-ups hidden by
         // later blocks: a shortfall there delays completion by a round trip. They get the tail
         // margin; blocks before them rely on top-ups.
+        let pacing_bps = self.rate.rate_bps();
+        let sending_bps = self
+            .send_speed
+            .bits_per_second(Instant::now())
+            .map_or(pacing_bps, |speed| speed.min(pacing_bps));
+        let loss = self.rate.loss_estimate().clamp(0.0, 0.9);
+        let block_wire_bytes =
+            f64::from(source_symbols) / (1.0 - loss) * transfer.packet_len as f64;
         let tail_blocks = tail_block_count(
-            self.rate.rate_bps(),
+            sending_bps,
             self.rtt,
-            transfer.layout.padded_block_len(prepared.block_id),
+            block_wire_bytes,
             self.config.interleave_blocks,
         );
         let tail = transfer.in_tail()
             || u64::from(prepared.block_id) + tail_blocks >= u64::from(transfer.layout.num_blocks);
+        transfer.counters.tail_blocks += u32::from(tail);
         transfer.tail_spread = if self.config.tail_dispersion {
             self.dispersion.factor().sqrt()
         } else {
@@ -1244,6 +1342,7 @@ impl SessionSender {
             top_up_symbols = counters.top_up_symbols,
             tail_top_ups = counters.tail_top_ups,
             tail_blocks_topped_up = counters.tail_blocks_topped_up,
+            tail_blocks = counters.tail_blocks,
             tail_sigma = format_args!("{:.2}", state.tail_sigma * state.tail_spread),
             loss_dispersion = format_args!("{:.2}", self.dispersion.factor()),
             dispersion_blocks = self.dispersion.observations(),
@@ -1263,6 +1362,10 @@ impl SessionSender {
                 .saturating_sub(counters.session_paced_at_start))
             .as_millis() as u64,
             rate_mbps = (self.rate.rate_bps() / 1e6) as u64,
+            send_speed_mbps = self
+                .send_speed
+                .bits_per_second(Instant::now())
+                .map_or(0, |speed| (speed / 1e6) as u64),
             loss_estimate = format_args!("{:.4}", self.rate.loss_estimate()),
             rtt_ms = self.rtt.as_secs_f64() * 1e3,
             reorder_packets = self.reorder_packets,
@@ -1292,6 +1395,8 @@ struct TransferCounters {
     /// overlaps with another one), and the number of distinct tail blocks topped up.
     tail_top_ups: u32,
     tail_blocks_topped_up: u32,
+    /// Blocks whose first budget got the tail margin.
+    tail_blocks: u32,
     session_idle_at_start: Duration,
     session_idle_tail_at_start: Duration,
     session_paced_at_start: Duration,
@@ -1312,6 +1417,7 @@ impl SessionSender {
         let now = Instant::now();
         let packet_number = self.next_pn.fetch_add(1, Ordering::Relaxed);
         self.rate.on_send(now, packet_number);
+        self.send_speed.on_sent(now, packet_len);
         let block = self.blocks[slot].as_mut().expect("sendable slot is active");
         let esi = block.next_esi(&self.prp);
 
@@ -1450,9 +1556,40 @@ mod tests {
     #[test]
     fn tail_covers_one_round_trip_of_blocks() {
         // 3.2 Gbit/s for 120 ms is 48 MB, i.e. 35 blocks of ~1.38 MB, plus 8 interleaved.
-        let blocks = tail_block_count(3.2e9, Duration::from_millis(100), 1_384_448, 8);
+        let blocks = tail_block_count(3.2e9, Duration::from_millis(100), 1_384_448.0, 8);
         assert_eq!(blocks, 35 + 8);
-        assert_eq!(tail_block_count(0.0, Duration::ZERO, 1, 0), 1);
+        // 256 source symbols at 10% loss in 1400-byte packets: ~398 KB per block on the wire.
+        let wire = 256.0 / 0.9 * 1400.0;
+        assert_eq!(
+            tail_block_count(5.2e9, Duration::from_millis(100), wire, 8),
+            196 + 8
+        );
+        assert_eq!(tail_block_count(0.0, Duration::ZERO, 1.0, 0), 1);
+    }
+
+    #[test]
+    fn send_speed_counts_busy_time_only() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut speed = SendSpeed::new();
+        assert_eq!(speed.bits_per_second(start), None);
+        // 1 MB per ms while busy: 8 Gbit/s.
+        speed.resume(start);
+        for i in 1..=30 {
+            speed.on_sent(ms(i), 1_000_000);
+        }
+        speed.pause(ms(30));
+        let busy = speed.bits_per_second(ms(30)).unwrap();
+        assert!((busy - 8e9).abs() < 0.05e9, "{busy}");
+        // A second of idleness changes nothing, and the speed carries over.
+        assert_eq!(speed.bits_per_second(ms(1030)), Some(busy));
+        // At half the speed for long enough, only recent samples count.
+        speed.resume(ms(1030));
+        for i in 1..=400 {
+            speed.on_sent(ms(1030 + 2 * i), 1_000_000);
+        }
+        let slower = speed.bits_per_second(ms(1830)).unwrap();
+        assert!((slower - 4e9).abs() < 0.05e9, "{slower}");
     }
 
     #[test]

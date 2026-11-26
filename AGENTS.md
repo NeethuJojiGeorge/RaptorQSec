@@ -165,7 +165,9 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   CPU, waiting, the allocator or core sharing (each measured), nor coding work (the same per
   byte from 256 to 1024 symbols). Anything that raises the memory touched by concurrent
   coding jobs or by the packet threads (block size, interleave, coding threads, per-symbol
-  storage) must be judged on Linux by CPU time per packet of the packet threads
+  storage, receive batch size: `udp::RECV_BATCH_BYTES`, 256 KiB, because 32 GRO messages of
+  ~2.9 MB per call slowed an overloaded client by 8%) must be judged on Linux by CPU time per
+  packet of the packet threads
   (`thread_cpu_ms` in the sender statistics, `cpu_pct` in the delivery thread's load line)
   and goodput under a fixed rate above the client's capacity, not by CPU usage. The window
   counts blocks: scale it with the block size.
@@ -270,7 +272,11 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Per-thread costs on Linux: the sender statistics (`transport::server::sender=debug`) carry
   the sender thread's `thread_cpu_ms`, context switches and page faults per transfer
   (`util::ThreadUsage`, `getrusage(RUSAGE_THREAD)`): CPU time well below the busy time
-  (elapsed − idle − paced) means waiting, equal means computing. `sudo perf stat -e
+  (elapsed − idle − paced) means waiting, equal means computing. The client's socket reader
+  logs `receive thread load` every 200 ms (`transport::client::receiver=debug`; `thread=
+  "receive"` without emulation, `"emulator reader"` with it): share of wall time handling
+  datagrams, datagrams and stored symbols, datagrams per receive call (full batches mean it
+  is behind), and on Linux CPU share and context switches. `sudo perf stat -e
   cycles,instructions,cache-references,cache-misses -- transport ...` gives the process's
   instructions per cycle and cache misses (Ubuntu blocks `perf` for normal users).
 * Socket buffers: `DataSocket::bind` reads back what the OS granted (Linux reports twice the
@@ -285,8 +291,9 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   does not turn emulation on; 2 µs gave ~3.5 Gbit/s on the Linux testbed, 3.5 µs ~2.3 on
   Windows) with `--fixed-rate` (a fixed rate ignores the client) or adaptive.
   `overloaded_client_completes_against_a_sender_that_ignores_it` (end-to-end) covers it.
-  Without emulation the kernel's drops show only in `RcvbufErrors` (`/proc/net/snmp`) and
-  as loss in the bench report.
+  Without emulation the kernel's drops show only in `RcvbufErrors` (`/proc/net/snmp`, which
+  counts GRO-coalesced packets of up to ~45 datagrams as one) and as loss in the bench
+  report. `--recv-batch N` (`ClientConfig::recv_batch`) limits the messages per receive call.
 * `tests/decode_order.rs` (ignored; run with `--release ... -- --ignored --nocapture`) compares
   decoding cost and failure rate for consecutive vs permuted repair ESIs.
 * `netem::Link::with_seed` gives deterministic link decisions for unit tests.
@@ -366,15 +373,28 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   and waiting investigation". Idea: window sized from the bandwidth-delay product instead of a
   fixed number of blocks (512, which also has to be scaled by hand with `--block-symbols`).
   These figures predate the 256-symbol default, which raised goodput by 29–44% in the matrix.
-* Waste with 256-symbol blocks at high loss: 6.1% symbols beyond K at 10% loss and 100 ms RTT
-  (1.5% with 1024 symbols). Budgets, top-ups and tail margins were tuned at 1024 symbols;
-  smaller blocks have more relative loss variance per block. Re-tune them (judge by "beyond
-  K" over the matrix).
-* Overload against a fixed rate: a client slowed to ~3.5 Gbit/s got 2.20–2.75 Gbit/s from a
-  sender at a fixed 6–8 Gbit/s with emulation (design.md, "Overload"): it processed fewer
-  symbols per second than unloaded, ~1 µs per excess arrival, possibly the emulator's own
-  per-arrival work. Measure the same without emulation (`--client-cost` alone); if the real
-  path keeps its capacity, the loss is an emulator artifact.
+* Waste with 256-symbol blocks at high loss: 4–6% symbols beyond K at 10% loss and 100 ms
+  RTT (1.7–5% with 1024 symbols), mostly tail margins (design.md, "Tail margins at 256
+  symbols"): the tail was sized from the pacing rate (up to `--max-rate` in sender-limited
+  mode) and source bytes, so it covered 37–58% of each transfer. Now sized from the sender's
+  measured speed (`SendSpeed`) and wire bytes per block; to be measured on Linux and in the
+  matrix (tail misses must not rise: `tail_blocks_topped_up`, `idle_tail_ms`). Bulk budgets
+  and top-ups cost ≤ 0.7%; the tail margin per block hits the 10% cap at 10% loss.
+* Overload against a fixed rate (design.md, "Overload"): a client slowed to ~3.5 Gbit/s
+  loses ~20% of its goodput against a sender at a fixed 6 Gbit/s with the default 8 MiB
+  socket buffer and full 32-message receive batches (2.83 against 3.55 Gbit/s adaptive),
+  ~12% with the 256 KiB batch default (`RECV_BATCH_BYTES`; diag19: 3.06 against 2.88 with
+  32 messages, adaptive and matrix unchanged). The loss is a higher thread cost per stored
+  symbol under overload, not the ~20% of symbols beyond K (Linux drops in runs of several ms
+  from a full large buffer, but discarded symbols cost only their receive call). Smaller
+  default buffers cost adaptive transfers (matrix rtt50 −12% at 1M, −17% at 512K), so the
+  default stays 8 MiB. Left (diag20): the kernel copying from a cold queue (load misses; gone
+  with a shallow buffer, ~5% goodput) and storing symbols into raptorq's decoder on the
+  receive thread (store misses: hash-set insert, `on_symbol`, `malloc`; half of that excess
+  went with fewer coding threads). Symbols now go into a per-block `SymbolStore` and raptorq
+  sees them only on the coding thread; to be measured. Emulation at 25 ms shows a second,
+  unidentified cause of per-block loss spread. Which defaults depend on the machine:
+  design.md, "Defaults and the machine".
 * Rate control: delay-based congestion signal, ECN, fairness tests with competing flows (the
   emulator's `--link-rate`/`--queue-limit` bottleneck is a starting point).
 * Burst loss of ~1 ms costs about 1.5% extra symbols with high variance. Explained (not a
@@ -385,13 +405,15 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
 * Tail margins scale with the measured loss dispersion (`server/dispersion.rs`): under 1 ms
   outages ~30% of transfers still take a top-up round trip (was ~80%), for ~+1.5 points of
   extra symbols. The rest are outages longer than the capped margin covers. A balanced drain
-  of the last blocks was tried and had no effect. Ideas: a smaller tail (rate × RTT uses the
-  pacing rate, which overestimates the delivery rate under loss, and in sender-limited mode is
-  1.25× the estimate: ~0.3 points of extra symbols estimated under 1 ms outages), or
-  proactive repair symbols during the final round trip, when the link is otherwise idle.
-* Diagnostics for tails: sender debug statistics include `tail_top_ups`, `tail_sigma`,
-  `loss_dispersion`, `dispersion_blocks`; trace logs `tail block topped up` (need, timeout or
-  not) and `first budget reported` (the dispersion observations).
+  of the last blocks was tried and had no effect. Idea: proactive repair symbols during the
+  final round trip, when the link is otherwise idle. (The tail is now sized from the sending
+  speed the sender achieves, not its pacing rate; see the 256-symbol item above.)
+* Diagnostics for tails: sender debug statistics include `tail_top_ups`, `tail_blocks` (blocks
+  given the tail margin), `tail_sigma`, `send_speed_mbps`, `loss_dispersion`,
+  `dispersion_blocks`; trace logs `tail block topped up` (need, timeout or not) and `first
+  budget reported` (the dispersion observations). In a session's first transfer the loss
+  estimate starts at 0, so first budgets grow during it: classifying tail blocks by "budget
+  above the transfer's smallest" counts nearly all of them; use warm transfers.
 * Small objects are round-trip bound (8 MiB at 100 ms RTT: 0.3–0.5 Gbit/s); sending the first
   data with or before `Accept` already happens, so the remaining cost is the tail round trip
   and rate-controller startup.

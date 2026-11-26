@@ -236,6 +236,7 @@ the emulation is added on top of the real network to a real server.
 | `--queue-limit 1000` | `limit 1000` | Packets that may wait for the bottleneck before tail drop |
 | `--downlink-only` | netem on one host | Impair only server → client (default: both directions) |
 | `--client-cost 3.5us` | (none) | Extra work (busy waiting) per symbol the client stores: a slower client, so that a sender can overload it. Testing aid; works without emulation too (does not turn it on) |
+| `--recv-batch 8` | as many as fit in 256 KiB (2 with GRO, 32 without on Linux) | Messages per receive call on the client's data socket (each up to 64 coalesced datagrams with GRO); `--recv-batch 32` restores the platform maximum. Testing aid |
 
 Per direction the model is: loss on entry → bottleneck FIFO (serialization at `--link-rate`,
 tail drop beyond `--queue-limit`) → delay + jitter. Unlike netem, `--queue-limit` counts only

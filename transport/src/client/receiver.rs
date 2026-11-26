@@ -1,13 +1,12 @@
 //! Client data-channel receive path.
 //!
 //! A dedicated thread receives datagrams, checks the replay window, authenticates and decrypts
-//! them and hands symbols to the [`TransferRx`] of their transfer. Symbols are inserted into
-//! per-block RaptorQ decoders; as soon as a block has K symbols its decoder is moved to the
-//! rayon pool for decoding, while later symbols of that block are queued. Decoded blocks are
+//! them and hands symbols to the [`TransferRx`] of their transfer. Symbols are appended to a
+//! per-block `SymbolStore`; as soon as a block has K symbols the store goes to a coding
+//! thread for decoding, while later symbols of that block are queued. Decoded blocks are
 //! verified, written to the sink and hashed in order.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +24,7 @@ use crate::netem::{DelayLine, Link};
 use crate::object::RandomObject;
 use crate::replay::ReplayWindow;
 use crate::udp::{DataSocket, RecvBuffers, is_transient_recv_error};
+use crate::util::ThreadUsage;
 use crate::wire::control::{BlockProgress, SessionStats, TransferFeedback};
 use crate::wire::packet::{
     CHALLENGE_LEN, DATA_PREFIX_LEN, DataPrefix, Header, PacketType, open_packet,
@@ -254,17 +254,18 @@ struct RxLoop {
 }
 
 impl RxLoop {
-    fn handle(&mut self, datagram: &mut [u8]) {
+    /// Processes one datagram; `true` if it stored a symbol for decoding.
+    fn handle(&mut self, datagram: &mut [u8]) -> bool {
         let shared = &self.shared;
         let Some(header) = Header::decode(datagram) else {
-            return;
+            return false;
         };
         if header.session_id != shared.session_id || !self.replay.check(header.packet_number) {
-            return;
+            return false;
         }
         let datagram_len = datagram.len() as u64;
         let Some(plaintext) = open_packet(&mut self.keys, &header, datagram) else {
-            return;
+            return false;
         };
         if let Some(highest) = self.replay.highest()
             && header.packet_number < highest
@@ -337,6 +338,7 @@ impl RxLoop {
             self.last_settle = Instant::now();
             self.update_settled();
         }
+        fate == SymbolFate::Stored
     }
 
     /// Recomputes the settled counters: packets up to `settled_pn` are behind the reordering
@@ -373,6 +375,7 @@ const SETTLE_MIN_LAG: u64 = 64;
 /// received datagram passes through that emulated link before it is processed, behind an
 /// emulated receive buffer of `receive_buffer` bytes (the socket buffer size). Every stored
 /// symbol costs the processing thread `client_cost` of extra work (`ClientConfig::client_cost`).
+/// Each receive call takes up to `recv_batch` messages (0: the platform's maximum).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_rx_thread(
     runtime: tokio::runtime::Runtime,
@@ -384,12 +387,13 @@ pub fn spawn_rx_thread(
     downlink: Option<Arc<Mutex<Link>>>,
     receive_buffer: usize,
     client_cost: Duration,
+    recv_batch: usize,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rqt-client-rx".into())
         .spawn(move || {
             runtime.block_on(async move {
-                let mut buffers = RecvBuffers::new(&socket, max_datagram);
+                let mut buffers = RecvBuffers::with_batch(&socket, max_datagram, recv_batch);
                 let mut state = RxLoop {
                     shared,
                     keys: KeyRing::new(secrets, Direction::ServerToClient),
@@ -403,7 +407,7 @@ pub fn spawn_rx_thread(
                 };
                 match downlink {
                     None => {
-                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
+                        receive_loop(&socket, &mut buffers, &shutdown, "receive", |datagram| {
                             state.handle(datagram)
                         })
                         .await
@@ -419,9 +423,16 @@ pub fn spawn_rx_thread(
                             tracing::error!("cannot start the emulated delivery thread");
                             return;
                         };
-                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
-                            line.push(datagram.len(), datagram.to_vec());
-                        })
+                        receive_loop(
+                            &socket,
+                            &mut buffers,
+                            &shutdown,
+                            "emulator reader",
+                            |datagram| {
+                                line.push(datagram.len(), datagram.to_vec());
+                                false
+                            },
+                        )
                         .await
                     }
                 }
@@ -461,7 +472,9 @@ fn spawn_delivery_thread(
                 let (line, task) = DelayLine::spawn_with_task(
                     link,
                     Some(receive_buffer),
-                    move |mut datagram: Vec<u8>, _| state.handle(&mut datagram),
+                    move |mut datagram: Vec<u8>, _| {
+                        state.handle(&mut datagram);
+                    },
                 );
                 if line_tx.send(line).is_ok() {
                     let _ = task.await;
@@ -472,23 +485,118 @@ fn spawn_delivery_thread(
     line_rx.recv().ok()
 }
 
+/// Reads the data socket until `shutdown`, passing each datagram to `handle`, which returns
+/// whether it stored a symbol. Logs the thread's load as `thread` ([`ReceiveMeter`]).
 async fn receive_loop(
     socket: &DataSocket,
     buffers: &mut RecvBuffers,
     shutdown: &Notify,
-    mut handle: impl FnMut(&mut [u8]),
+    thread: &'static str,
+    mut handle: impl FnMut(&mut [u8]) -> bool,
 ) {
+    let mut meter = ReceiveMeter::new(thread, Instant::now());
     loop {
+        let mut handling_since = None;
+        let mut datagrams = 0;
+        let mut stored = 0;
         let result = tokio::select! {
-            result = buffers.recv_with(socket, |_, datagram| handle(datagram)) => result,
+            result = buffers.recv_with(socket, |_, datagram| {
+                handling_since.get_or_insert_with(Instant::now);
+                datagrams += 1;
+                stored += u64::from(handle(datagram));
+            }) => result,
             _ = shutdown.notified() => break,
         };
+        let now = Instant::now();
+        let handling = handling_since.map_or(Duration::ZERO, |since| now - since);
+        meter.add(handling, datagrams, stored, now);
         if let Err(error) = result
             && !is_transient_recv_error(&error)
         {
             tracing::warn!("data channel receive failed: {error}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+/// The receive thread's load is logged this often (debug level).
+const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Load of a thread that reads the data socket (`receive thread load`, debug level): the share
+/// of wall time spent handling received datagrams (the rest is the receive call itself and
+/// waiting for data), datagrams, symbols stored, and datagrams per receive call (a reader that
+/// falls behind gets full batches). On Linux also the thread's CPU share, context switches
+/// and page faults. With emulation the reader only fills the delay line (nothing stored); the
+/// delivery thread logs its own load (`delivery thread load`, netem).
+struct ReceiveMeter {
+    thread: &'static str,
+    since: Instant,
+    handling: Duration,
+    datagrams: u64,
+    stored: u64,
+    calls: u64,
+    largest_call: u64,
+    usage: Option<ThreadUsage>,
+}
+
+impl ReceiveMeter {
+    fn new(thread: &'static str, now: Instant) -> ReceiveMeter {
+        ReceiveMeter {
+            thread,
+            since: now,
+            handling: Duration::ZERO,
+            datagrams: 0,
+            stored: 0,
+            calls: 0,
+            largest_call: 0,
+            usage: ThreadUsage::now(),
+        }
+    }
+
+    fn add(&mut self, handling: Duration, datagrams: u64, stored: u64, now: Instant) {
+        if datagrams > 0 {
+            self.handling += handling;
+            self.datagrams += datagrams;
+            self.stored += stored;
+            self.calls += 1;
+            self.largest_call = self.largest_call.max(datagrams);
+        }
+        let elapsed = now.duration_since(self.since);
+        if elapsed < LOAD_LOG_INTERVAL {
+            return;
+        }
+        if self.datagrams > 0 {
+            let percent = |part: Duration| part.as_secs_f64() * 100.0 / elapsed.as_secs_f64();
+            let per_call = self.datagrams as f64 / self.calls as f64;
+            let usage = ThreadUsage::now()
+                .zip(self.usage)
+                .map(|(now, then)| now.since(&then));
+            match usage {
+                Some(usage) => tracing::debug!(
+                    thread = self.thread,
+                    busy_pct = format_args!("{:.0}", percent(self.handling)),
+                    datagrams = self.datagrams,
+                    stored = self.stored,
+                    per_call = format_args!("{per_call:.1}"),
+                    largest_call = self.largest_call,
+                    cpu_pct = format_args!("{:.0}", percent(usage.cpu)),
+                    voluntary_switches = usage.voluntary_switches,
+                    involuntary_switches = usage.involuntary_switches,
+                    minor_faults = usage.minor_faults,
+                    "receive thread load"
+                ),
+                None => tracing::debug!(
+                    thread = self.thread,
+                    busy_pct = format_args!("{:.0}", percent(self.handling)),
+                    datagrams = self.datagrams,
+                    stored = self.stored,
+                    per_call = format_args!("{per_call:.1}"),
+                    largest_call = self.largest_call,
+                    "receive thread load"
+                ),
+            }
+        }
+        *self = ReceiveMeter::new(self.thread, now);
     }
 }
 
@@ -541,14 +649,83 @@ pub enum SymbolFate {
     Unused,
 }
 
+/// Symbols of a block as received: their ESIs, and their bytes back to back. The receive
+/// thread only appends (one copy per symbol, no allocation once the block has started); the
+/// decoding attempt on a coding thread turns them into raptorq packets, or assembles the block
+/// directly when they are its source symbols. Before, each symbol went into raptorq's decoder
+/// on the receive thread (an allocation, a hash-set insert, per-block bookkeeping): with the
+/// kernel's copy those were the receive thread's main cache-miss sites, and an overloaded
+/// client, with many blocks in progress at once, had ~3.5 times the store misses per datagram
+/// of one that kept up (design.md, "Overload").
+#[derive(Default)]
+struct SymbolStore {
+    esis: Vec<u32>,
+    data: Vec<u8>,
+}
+
+impl SymbolStore {
+    fn with_capacity(symbols: usize, symbol_size: usize) -> SymbolStore {
+        SymbolStore {
+            esis: Vec::with_capacity(symbols),
+            data: Vec::with_capacity(symbols * symbol_size),
+        }
+    }
+
+    fn len(&self) -> u32 {
+        self.esis.len() as u32
+    }
+
+    fn is_empty(&self) -> bool {
+        self.esis.is_empty()
+    }
+
+    fn push(&mut self, esi: u32, symbol: &[u8]) {
+        self.esis.push(esi);
+        self.data.extend_from_slice(symbol);
+    }
+
+    /// The block's data if the store holds each of its `source_symbols` source symbols once
+    /// (blocks have a single sub-block, so the data is the source symbols in ESI order).
+    fn assemble_sources(&self, source_symbols: u32, symbol_size: usize) -> Option<Vec<u8>> {
+        if self.len() != source_symbols || symbol_size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; source_symbols as usize * symbol_size];
+        let mut seen = vec![false; source_symbols as usize];
+        for (&esi, symbol) in self.esis.iter().zip(self.data.chunks_exact(symbol_size)) {
+            let seen = seen.get_mut(esi as usize)?;
+            if std::mem::replace(seen, true) {
+                return None;
+            }
+            block[esi as usize * symbol_size..][..symbol_size].copy_from_slice(symbol);
+        }
+        Some(block)
+    }
+
+    fn into_packets(self, symbol_size: usize) -> impl Iterator<Item = EncodingPacket> {
+        let SymbolStore { esis, data } = self;
+        esis.into_iter().enumerate().map(move |(i, esi)| {
+            EncodingPacket::new(
+                PayloadId::new(0, esi),
+                data[i * symbol_size..][..symbol_size].to_vec(),
+            )
+        })
+    }
+}
+
 enum BlockSlot {
     Idle,
-    Collecting(Box<SourceBlockDecoder>),
-    /// The decoder is on a worker thread; symbols arriving meanwhile are queued, unless
+    /// Symbols collected so far. After a failed decoding attempt `decoder` holds that
+    /// attempt's symbols (raptorq keeps them), and every further symbol starts another one.
+    Collecting {
+        store: SymbolStore,
+        decoder: Option<Box<SourceBlockDecoder>>,
+    },
+    /// An attempt is on a coding thread; symbols arriving meanwhile are queued, unless
     /// `all_source` (the attempt has every source symbol and cannot fail), and at most
     /// `MAX_PENDING_SYMBOLS`.
     Decoding {
-        pending: Vec<EncodingPacket>,
+        pending: SymbolStore,
         received: u32,
         all_source: bool,
     },
@@ -723,7 +900,6 @@ impl TransferRx {
             return SymbolFate::Unused;
         }
         self.symbols.fetch_add(1, Ordering::Relaxed);
-        let packet = || EncodingPacket::new(PayloadId::new(0, esi), symbol.to_vec());
         let source_symbols = self.layout.block_symbols(block);
 
         let mut guard = self.state.lock().unwrap();
@@ -742,10 +918,10 @@ impl TransferRx {
             } => {
                 // An attempt with every source symbol cannot fail; one with repair symbols can,
                 // and the next attempt takes what is pending.
-                if *all_source || pending.len() >= MAX_PENDING_SYMBOLS {
+                if *all_source || pending.len() as usize >= MAX_PENDING_SYMBOLS {
                     return SymbolFate::Unused;
                 }
-                pending.push(packet());
+                pending.push(esi, symbol);
                 return SymbolFate::Stored;
             }
             BlockSlot::Idle => {
@@ -766,32 +942,35 @@ impl TransferRx {
                     return SymbolFate::Unused;
                 }
                 state.active_bytes += block_len;
-                *slot = BlockSlot::Collecting(Box::new(SourceBlockDecoder::new(
-                    0, &self.oti, block_len,
-                )));
+                *slot = BlockSlot::Collecting {
+                    store: SymbolStore::with_capacity(
+                        source_symbols as usize,
+                        usize::from(self.layout.symbol_size),
+                    ),
+                    decoder: None,
+                };
                 state.active.insert(block);
             }
-            BlockSlot::Collecting(_) => {}
+            BlockSlot::Collecting { .. } => {}
         }
         if esi < source_symbols {
             state.sources[block as usize] += 1;
         }
         let slot = &mut state.blocks[block as usize];
-        let BlockSlot::Collecting(decoder) = slot else {
+        let BlockSlot::Collecting { store, decoder } = slot else {
             unreachable!("slot is collecting");
         };
-        let received = decoder.received_symbol_count();
-        if received + 1 < source_symbols {
-            // Below K symbols `decode` only stores the symbol.
-            let _ = decoder.decode(iter::once(packet()));
+        store.push(esi, symbol);
+        let received = store.len() + decoder.as_ref().map_or(0, |d| d.received_symbol_count());
+        if received < source_symbols {
             return SymbolFate::Stored;
         }
         let all_source = state.sources[block as usize] >= source_symbols;
-        let BlockSlot::Collecting(decoder) = std::mem::replace(
+        let BlockSlot::Collecting { store, decoder } = std::mem::replace(
             slot,
             BlockSlot::Decoding {
-                pending: Vec::new(),
-                received: received + 1,
+                pending: SymbolStore::default(),
+                received,
                 all_source,
             },
         ) else {
@@ -801,18 +980,37 @@ impl TransferRx {
         state.source_only += u64::from(all_source);
         drop(guard);
         let this = self.clone();
-        let batch = vec![packet()];
-        crate::coding::spawn(move || this.decode(block, decoder, batch));
+        crate::coding::spawn(move || this.decode(block, decoder, store, all_source));
         SymbolFate::Stored
     }
 
+    /// A decoding attempt on a coding thread: with `decoder` from a failed earlier attempt, or
+    /// a new one; a first attempt with every source symbol only assembles them.
     fn decode(
         self: Arc<Self>,
         block: u32,
-        mut decoder: Box<SourceBlockDecoder>,
-        batch: Vec<EncodingPacket>,
+        decoder: Option<Box<SourceBlockDecoder>>,
+        store: SymbolStore,
+        all_source: bool,
     ) {
-        if let Some(data) = decoder.decode(batch) {
+        let symbol_size = usize::from(self.layout.symbol_size);
+        if all_source
+            && decoder.is_none()
+            && let Some(data) =
+                store.assemble_sources(self.layout.block_symbols(block), symbol_size)
+        {
+            drop(store);
+            self.finish_block(block, data);
+            return;
+        }
+        let mut decoder = decoder.unwrap_or_else(|| {
+            Box::new(SourceBlockDecoder::new(
+                0,
+                &self.oti,
+                self.layout.padded_block_len(block) as u64,
+            ))
+        });
+        if let Some(data) = decoder.decode(store.into_packets(symbol_size)) {
             drop(decoder);
             self.finish_block(block, data);
             return;
@@ -827,17 +1025,20 @@ impl TransferRx {
             return;
         };
         if pending.is_empty() {
-            *slot = BlockSlot::Collecting(decoder);
+            *slot = BlockSlot::Collecting {
+                store: SymbolStore::default(),
+                decoder: Some(decoder),
+            };
             state.decode_failures += 1;
             drop(guard);
             self.progress.notify_one();
             return;
         }
         let batch = std::mem::take(pending);
-        *received += batch.len() as u32;
+        *received += batch.len();
         state.decode_attempts += 1;
         drop(guard);
-        crate::coding::spawn(move || self.decode(block, decoder, batch));
+        crate::coding::spawn(move || self.decode(block, Some(decoder), batch, false));
     }
 
     fn finish_block(&self, block: u32, mut data: Vec<u8>) {
@@ -935,8 +1136,9 @@ impl TransferRx {
             .filter_map(|&block| {
                 let source_symbols = self.layout.block_symbols(block);
                 match &state.blocks[block as usize] {
-                    BlockSlot::Collecting(decoder) => {
-                        let received = decoder.received_symbol_count();
+                    BlockSlot::Collecting { store, decoder } => {
+                        let received =
+                            store.len() + decoder.as_ref().map_or(0, |d| d.received_symbol_count());
                         Some(BlockProgress {
                             block,
                             received,
@@ -948,7 +1150,7 @@ impl TransferRx {
                         pending, received, ..
                     } => Some(BlockProgress {
                         block,
-                        received: received + pending.len() as u32,
+                        received: received + pending.len(),
                         need: 0,
                     }),
                     BlockSlot::Idle | BlockSlot::Done => None,
@@ -1269,5 +1471,82 @@ mod tests {
         }
         assert_eq!(transfer.outcome(), Some(Ok(())));
         assert_eq!(sink.take_data().unwrap(), data);
+    }
+
+    #[test]
+    fn source_symbols_are_assembled_in_esi_order_only_when_each_is_there_once() {
+        let mut store = SymbolStore::with_capacity(3, 2);
+        store.push(2, &[5, 6]);
+        store.push(0, &[1, 2]);
+        store.push(1, &[3, 4]);
+        assert_eq!(store.assemble_sources(3, 2), Some(vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(store.assemble_sources(4, 2), None);
+        let mut duplicate = SymbolStore::default();
+        for esi in [0, 1, 1] {
+            duplicate.push(esi, &[0, 0]);
+        }
+        assert_eq!(duplicate.assemble_sources(3, 2), None);
+        let mut repair = SymbolStore::default();
+        for esi in [0, 1, 7] {
+            repair.push(esi, &[0, 0]);
+        }
+        assert_eq!(repair.assemble_sources(3, 2), None);
+        let packets: Vec<_> = store.into_packets(2).collect();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[1].payload_id().encoding_symbol_id(), 0);
+        assert_eq!(packets[1].data(), &[1, 2]);
+    }
+
+    #[test]
+    fn a_failed_attempt_keeps_its_symbols_and_the_next_symbol_retries() {
+        let (layout, data) = two_blocks();
+        let sink = Arc::new(MemorySink::new(data.len() as u64).unwrap());
+        let transfer = Arc::new(TransferRx::new(
+            1,
+            layout,
+            sink.clone(),
+            None,
+            false,
+            Arc::new(ActiveBudget::new(DEFAULT_MAX_ACTIVE_BYTES)),
+        ));
+        let encode = |block: u32| {
+            let mut padded = vec![0u8; layout.padded_block_len(block)];
+            let bytes = block_data(&layout, &data, block);
+            padded[..bytes.len()].copy_from_slice(&bytes);
+            SourceBlockEncoder::new(0, &layout.block_oti(), &padded)
+        };
+        let mut symbol = vec![0u8; usize::from(layout.symbol_size)];
+        let mut send = |block: u32, esi: u32| {
+            encode(block).encode_symbol_into(esi, &mut symbol);
+            transfer.on_symbol(block, esi, &symbol)
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "decoding timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // K symbols of block 0, but source symbol 0 twice and the last one missing: the
+        // attempt cannot succeed (K - 1 distinct symbols).
+        let k0 = layout.block_symbols(0);
+        send(0, 0);
+        for esi in 0..k0 - 1 {
+            send(0, esi);
+        }
+        wait(&|| transfer.counters().decode_failures == 1);
+        let progress = transfer.feedback(0).progress;
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].need, 1);
+        // The missing symbol starts another attempt with the kept ones.
+        assert_eq!(send(0, k0 - 1), SymbolFate::Stored);
+        wait(&|| transfer.feedback(0).completed_prefix >= 1);
+        for esi in 0..layout.block_symbols(1) {
+            send(1, esi);
+        }
+        wait(&|| transfer.outcome().is_some());
+        assert_eq!(transfer.outcome(), Some(Ok(())));
+        assert_eq!(sink.take_data().unwrap(), data);
+        assert_eq!(transfer.counters().decode_attempts, 3);
     }
 }

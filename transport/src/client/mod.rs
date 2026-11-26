@@ -78,6 +78,10 @@ pub struct ClientConfig {
     /// processes data packets, so that a sender can overload it where it is otherwise the
     /// faster side. Works with and without `impairment`.
     pub client_cost: Duration,
+    /// Messages per receive call on the data socket (each holds up to 64 coalesced datagrams
+    /// with GRO), at most the platform's maximum (32 on Linux); 0 for the default, as many as
+    /// fit in `udp::RECV_BATCH_BYTES` (2 with GRO). Other values are a testing aid.
+    pub recv_batch: usize,
 }
 
 impl ClientConfig {
@@ -102,6 +106,7 @@ impl ClientConfig {
             stall_timeout: Duration::from_secs(30),
             max_active_bytes: DEFAULT_MAX_ACTIVE_BYTES,
             client_cost: Duration::ZERO,
+            recv_batch: 0,
         }
     }
 }
@@ -327,6 +332,7 @@ impl Client {
             // actually granted.
             socket.recv_buffer_size(),
             config.client_cost,
+            config.recv_batch,
         )?;
         // Stops the receive thread if connecting fails below.
         let mut shutdown_guard = NotifyOnDrop(Some(rx_shutdown.clone()));

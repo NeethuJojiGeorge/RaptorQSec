@@ -340,6 +340,11 @@ struct NetemArgs {
     /// (testing aid; with or without emulation).
     #[arg(long, default_value = "0us", value_parser = parse_duration)]
     client_cost: Duration,
+    /// Messages per receive call on the client's data socket (each up to 64 coalesced
+    /// datagrams with GRO), at most 32 on Linux; 0 for the default, as many as fit in 256 KiB
+    /// of buffers (2 with GRO). Testing aid.
+    #[arg(long, default_value_t = 0)]
+    recv_batch: usize,
 }
 
 impl NetemArgs {
@@ -568,6 +573,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
     config.stall_timeout = args.stall_timeout;
     config.impairment = impairment;
     config.client_cost = args.netem.client_cost;
+    config.recv_batch = args.netem.recv_batch;
     let client = Client::connect(config).await?;
     println!(
         "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
@@ -623,6 +629,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     client_config.socket_buffer = args.tuning.socket_buffer;
     client_config.impairment = impairment.clone();
     client_config.client_cost = args.netem.client_cost;
+    client_config.recv_batch = args.netem.recv_batch;
     let client = Client::connect(client_config).await?;
     println!(
         "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
@@ -648,6 +655,12 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
         println!(
             "slowed client: {} of extra work per stored symbol",
             format_duration(args.netem.client_cost)
+        );
+    }
+    if args.netem.recv_batch > 0 {
+        println!(
+            "client receive batch: up to {} messages per receive call",
+            args.netem.recv_batch
         );
     }
     println!("{} (shared by server and client)", coding_threads_line());

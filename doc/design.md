@@ -105,12 +105,19 @@ budgets; 0 leaves every loss to top-ups (see "Waste and waiting investigation").
 
 **Tail blocks.** A shortfall in a block whose first budget is sent within the transfer's last
 round trip cannot be hidden by later blocks: it delays completion by a round trip. The last
-`tail_block_count = ceil(rate · (RTT + 20 ms) / block bytes) + interleave_blocks` blocks (and
-every block once all have been scheduled) therefore get a tail margin, for first budgets and
-top-ups. The margin σ is chosen so that the probability that *any* tail block falls short is at
-most `tail_miss_probability` (default 0.1%): per block `0.1% / tail_blocks`, about σ = 4.1 for
-43 tail blocks (normal approximation of the binomial loss count), and never below
-`tail_budget_sigma = 2`.
+`tail_block_count = ceil(speed · (RTT + 20 ms) / block wire bytes) + interleave_blocks` blocks
+(and every block once all have been scheduled) therefore get a tail margin, for first budgets
+and top-ups. `speed` is what the sender achieves while it has something to send (`SendSpeed`:
+bytes per second of sending and pacing time over the last ~160 ms of it, idle time excluded,
+at most the pacing rate), and a block's wire bytes are its loss-compensated budget in packets,
+`K / (1 − p) · packet length`. The pacing rate and source bytes, used before, gave 256-symbol
+blocks at 100 ms RTT the tail margin on 37–58% of every transfer (Linux: pacing rate 7.5–10
+Gbit/s, the `--max-rate` cap, while the CPU-limited sender achieved ~5.2), against about a
+quarter now, and those margins were most of the symbols beyond K (3.3–5.6% of 4.0–6.1% at 10%
+loss; "Tail margins at 256 symbols" under Performance). The margin σ is chosen so that the
+probability that *any* tail block falls short is at most `tail_miss_probability` (default
+0.1%): per block `0.1% / tail_blocks`, about σ = 4.1 for 43 tail blocks (normal approximation
+of the binomial loss count), and never below `tail_budget_sigma = 2`.
 
 The binomial model holds for independent loss only. Under outages a block either escapes or
 loses many symbols at once, so the sender measures the spread (`LossDispersion` in
@@ -197,11 +204,17 @@ the matching `block receive record` (symbols received in total and when decoding
 
 ## Receiver
 
-`TransferRx` holds one slot per block: `Idle` → `Collecting(decoder)` → `Decoding { pending }`
-→ `Done`. Below K symbols, symbols are inserted into raptorq's `SourceBlockDecoder` on the
-receive thread (cheap). The K-th symbol moves the decoder to a coding thread for the decoding
-attempt; symbols arriving meanwhile are queued and fed into a follow-up attempt if the first
-fails. This keeps the receive thread from blocking on Gaussian elimination.
+`TransferRx` holds one slot per block: `Idle` → `Collecting { store, decoder }` → `Decoding {
+pending }` → `Done`. Below K symbols the receive thread appends each symbol to the block's
+`SymbolStore` (its bytes into a buffer reserved when the block starts, its ESI to a list: one
+copy, no allocation). The K-th symbol hands the store to a coding thread for the decoding
+attempt: a block with all its source symbols is assembled directly (the data is the source
+symbols in ESI order), any other goes through raptorq's `SourceBlockDecoder`. Symbols
+arriving meanwhile are queued and fed into a follow-up attempt if the first fails; after a
+failed attempt without queued symbols the decoder (which keeps its symbols) stays in the slot
+and every further symbol starts another attempt. This keeps Gaussian elimination and raptorq's
+per-symbol bookkeeping (an allocation and a hash-set insert per symbol) off the receive
+thread; the bookkeeping was a main source of its cache misses ("Overload").
 
 Memory on the client:
 
@@ -250,19 +263,148 @@ purpose and asks nothing of the sender. Two details keep an overloaded client ch
 
 Testing needs a client slower than the sender: `--client-cost` (`ClientConfig::client_cost`)
 busy-waits on the thread that processes data packets for each symbol it stores, with or
-without emulation. A fixed rate (`--fixed-rate`) ignores the client. Linux, 256-symbol blocks,
-client slowed by 2 µs (~3.5 Gbit/s; 320,000–328,000 symbols per second unloaded), emulated
-50 ms RTT, 6 transfers per cell:
+without emulation. A fixed rate (`--fixed-rate`) ignores the client. Linux (kernel 5.15),
+256-symbol blocks, client slowed by 2 µs, 4 warm transfers per cell (the 2nd and 3rd of a
+session, 2 sessions); "received" is all symbols of the transfer per second, "beyond K" the
+share of them above the source symbols:
 
-* **Adaptive sender**: the third transfer of a session runs at 3.38–3.39 Gbit/s without loss,
-  every block decoded from its source symbols alone (warm transfers 3.06–3.39).
-* **Fixed 6–8 Gbit/s** (a sender that keeps sending faster): 2.20–2.75 Gbit/s. The client
-  wasted little of what it processed (8–33% of the symbols beyond what was needed) but
-  processed fewer symbols per second than unloaded: 227,000–338,000. The excess arrivals cost
-  its thread time, ~1 µs each by the numbers. With emulation that is the emulator's own work:
-  every arrival passes through the delay line on the delivery thread, dropped or not, while a
-  kernel drops in its network stack, not on the application's thread. Whether a client
-  without emulation keeps its capacity is still to be measured.
+| Path | Adaptive: goodput / received / beyond K | Fixed 6 Gbit/s | Fixed 8 Gbit/s |
+|---|---|---|---|
+| real (loopback, no emulation) | 3.43–3.63 / 320–337k / 0.4–0.9% | 2.84–2.91 / 312–320k / 17–21% | 2.81–2.87 / 315–321k / 20–22% |
+| emulated, 100 µs delay | 3.16–3.53 / 302–336k / 2.7–3.5% | 2.63–2.87 / 261–295k / 7.5–13% | 2.53–2.85 / 254–288k / 7.7–10% |
+| emulated, 25 ms delay | 2.91–3.13 / 280–296k / 2.3–4.0% | 2.38–2.44 / 248–272k / 13–21% | 2.32–2.52 / 240–278k / 12–19% |
+
+(The sender reaches ~500,000 packets per second, ~5.6 Gbit/s, so 8 Gbit/s sends the same as
+6.) An adaptive sender gets the client's capacity. Against a fixed rate the client loses
+~19% of its goodput on every path.
+
+**Real path: a full large socket buffer** (diag16–17). The receive thread is saturated under
+overload (CPU 99–100%, no involuntary switches), so what counts is its time per stored
+symbol. It grows with the socket buffer. Fixed 6 Gbit/s, same client, 6 warm transfers per
+row (`receive thread load`; "per stored" is the thread's handling time over stored symbols,
+the receive call excluded):
+
+| `--socket-buffer` | Goodput (mean) | Beyond K | Stored per s | Per stored | Datagrams per receive call |
+|---|---|---|---|---|---|
+| 8M (default) | 2.66–2.90 (2.78) | 19–23% | 258,000–277,000 | 3.13–3.41 µs | ~1,420 (full batches) |
+| 2M | 2.74–3.01 (2.90) | 12–16% | 264,000–289,000 | 3.04–3.34 µs | ~1,440 |
+| 512K | 3.16–3.35 (3.27) | 7–9% | 305,000–322,000 | 2.94–3.08 µs | ~810 (the whole buffer) |
+| 8M, adaptive sender | 3.24–3.60 (3.48) | 0–2% | 302,000–337,000 | 2.81–2.89 µs | 48–579 |
+
+* **Drop runs**: Linux 5.15 returns a UDP socket's receive memory only per quarter of its
+  buffer (`udp_rmem_release`: freed bytes accumulate until they reach `sk_rcvbuf / 4`, or the
+  reader's queue runs empty) and drops every arrival while the charged memory exceeds the
+  buffer. A full socket therefore alternates between accepting and dropping everything: with
+  8 MiB (`sk_rcvbuf` 16 MiB, quarters of ~2,900 datagrams) ~5.8 ms of acceptance at 500,000
+  packets per second, then ~3.4 ms of drops until the reader has taken the next quarter at
+  315,000 per second (37% loss predicted, 33–41% observed). One block's ~410 symbols
+  (interleaved with 7 other blocks) take ~6.6 ms to send, so per-block loss is bimodal. Per
+  block (traces, warm transfers): with 8M the first budget's loss has a standard deviation of
+  0.25 across blocks (binomial: 0.024): a third of the blocks lose under 20% and a fifth over
+  55%, and the blocks that need no top-up (about half) receive ~80 symbols beyond K each (18–28
+  with 512K); with 512K the deviation is 0.065 and almost no block is that far off. The
+  sender's loss dispersion follows (83–112 at 8M, 9–15 at 512K).
+* **But the surplus costs little**: a least-squares fit of the thread's handling time over
+  its 200 ms load intervals (handling = a × stored + b × discarded symbols) gives b ≈ 0 in
+  every cell (−0.7 to −0.06 µs, noise): a symbol beyond K costs only its share of the receive
+  call. What makes the overloaded client slow is a higher cost per stored symbol:
+
+  | Cell | a, per stored symbol | Receive call per datagram |
+  |---|---|---|
+  | 8M, adaptive | 2.84 µs | 0.17 µs |
+  | 8M, fixed 6G | 3.29 µs | 0.38 µs |
+  | 2M / 1M, fixed 6G | 3.18 / 3.22 µs | 0.37 / 0.30 µs |
+  | 512K, fixed 6G | 3.05 µs | 0.17 µs |
+
+  At 8M that is 3.73 µs of thread time per stored symbol (handling plus 1.16 receive calls'
+  worth), against 3.01 unloaded: 268,000 stored per second predicted, 258,000–277,000
+  observed. The surplus accounts for ~0.06 µs of the 0.72 µs difference.
+* **Receive batches** (diag18): an overloaded client's every receive call returned a full
+  batch, 32 GRO messages (~1,430 datagrams in ~2.9 MB of buffers), far beyond the core's
+  256 KB L2 cache, so a datagram was evicted between its copy and its processing. Same
+  binary, 8M buffer, fixed 6 Gbit/s, 6 warm transfers per row, `--recv-batch`:
+
+  | Messages per call | Goodput (mean) | a, per stored | Receive call per datagram |
+  |---|---|---|---|
+  | 32 (the platform maximum) | 2.75–2.89 (2.83) | 3.28 µs | 0.37 µs |
+  | 8 | 2.88–3.00 (2.97) | 3.15 µs | 0.29 µs |
+  | 2 | 2.98–3.13 (3.06) | 3.18 µs | 0.29 µs |
+  | 32, with a 512K buffer | 2.89–3.26 (3.11) | 3.14 µs | 0.17 µs |
+  | 32 / 8, adaptive sender | 3.55 / 3.55 | 2.82 / 2.85 µs | 0.16 / 0.14 µs |
+
+  Most of the small buffer's advantage was its smaller batches (~810 datagrams per call):
+  with 2 messages per call the 8M buffer comes within 2% of it, and an adaptive sender's
+  client, which gets small batches anyway, does not change. Hence the default: as many
+  messages per call as fit in 256 KiB of buffers (`udp::RECV_BATCH_BYTES`; 2 with GRO's 64
+  segments of 1,400 bytes, the platform's 32 without GRO, where a message holds one
+  datagram). Left: the receive call still costs 0.29 µs per datagram against 0.17 with a
+  shallow queue (data that waited ~50 ms), and each stored symbol ~0.3 µs more than unloaded
+  even with small batches. That residual is not the symbol mix (raptorq stores source and
+  repair symbols alike); one candidate is the concurrent work of overload, nearly every block
+  needing a full RaptorQ decode and the sender encoding ~80% more symbols (all of them
+  repair), competing for the shared cache. `perf stat -t` on the receive thread (diag19, with
+  the new default) counted 4.1 last-level cache misses per 1,000 instructions under a fixed
+  6 Gbit/s against 0.51 with an adaptive sender (~65 against ~8 per datagram; the adaptive
+  window caught only the end of its session, so take the ratio, not the totals).
+  Confirmation of the default (diag19, 6 warm transfers each): fixed 6 Gbit/s 3.00–3.12
+  Gbit/s (mean 3.06) against 2.84–2.92 (2.88) with 32 messages per call; adaptive 3.47
+  against 3.50; the matrix unchanged within noise (loopback 6.93 / 6.73 against 6.86 / 6.88,
+  jit5 3.66 / 3.67 against 3.52 / 3.42).
+* **What is left** (diag20, fixed 6 Gbit/s, 6 warm transfers per row, each cell removing one
+  suspect with a runtime flag):
+
+  | Cell | Goodput (mean) | a, per stored | Receive call per datagram |
+  |---|---|---|---|
+  | defaults | 3.05 | 3.16 µs | 0.28 µs |
+  | `--socket-buffer 512K` (no cold queue) | 3.20 | 3.15 µs | 0.15 µs |
+  | `--coding-threads 2` (little concurrent coding) | 3.23 | 3.01 µs | 0.24 µs |
+  | `--interleave 4` (fewer blocks filled at once) | 3.09 | 3.00 µs | 0.28 µs |
+  | adaptive sender | 3.56 | 2.84 µs | 0.15 µs |
+
+  `perf stat -t` and `perf record -e cache-misses` on the receive thread, per datagram:
+  last-level load misses ~3.0 (adaptive), ~13.7 (6 Gbit/s), ~3.8 (6 Gbit/s, 512K); store
+  misses ~4.9, ~17.3, ~16.4. The load misses are the kernel copying from a cold queue (its
+  share of the misses 39% at 8M, 13% at 512K): a shallow buffer removes them entirely. The
+  store misses stay with any buffer; they come from storing symbols (raptorq's per-block
+  hash-set insert 13–19% of the misses, `on_symbol` 13–19%, `malloc` and its helpers 8–11%,
+  the copy ~4%), which go cold when many blocks are in progress, as under overload, and
+  partly from coding threads competing for the cache (half the excess per stored symbol went
+  with 2 coding threads). Hence the per-block `SymbolStore` (client/receiver.rs): the receive
+  thread appends each symbol's bytes to a buffer reserved when the block starts and its ESI to
+  a list; the coding thread builds raptorq's packets when an attempt starts, or assembles a
+  block that arrived with all its source symbols directly (one sub-block: the data is the
+  source symbols in ESI order). To be measured on Linux.
+* With emulation at 25 ms the per-block loss is spread too (standard deviation 0.15–0.19,
+  surplus 14%) although the kernel drops nothing there: a second, RTT-dependent cause, not
+  identified. The emulator's delivery thread also schedules every arrival, dropped or not
+  (~1 µs each), and its buffer frees space per batch of 64 datagrams; it does not model the
+  kernel's drop runs.
+
+A small buffer is not free: the buffer absorbs transient backlogs (with emulated jitter and
+reordering, 16 MiB absorbed backlogs that 8 MiB partly dropped, see "Linux caveat"), and the
+sender's 10 ms queue signal assumes it holds more than 10 ms (512K, i.e. 1 MiB granted, holds
+~2.4 ms at 3.5 Gbit/s). The matrix with `--extra "--socket-buffer ..."` (Linux, 2 rounds,
+means per scenario in Gbit/s; the emulated buffer is as large as the socket's):
+
+| Scenario | 8M | 1M | 512K |
+|---|---|---|---|
+| loopback (real path) | 6.78 / 6.86 | 6.93 / 6.93 | 6.88 / 6.82 |
+| rtt50 | 5.11 / 5.01 | 4.53 / 4.37 | 4.11 / 4.26 |
+| rtt100-loss2 | 3.44 / 3.51 | 3.37 / 3.41 | 2.61 / 2.73 |
+| rtt100-loss10 | 3.13 / 2.79 | 2.93 / 3.13 | 1.61 / 2.37 |
+| rtt50-burst1ms | 4.14 / 3.89 | 4.46 / 4.45 | 3.69 / 3.59 |
+| rtt50-cjit-loss2 | 3.90 / 3.69 | 3.88 / 3.88 | 3.47 / 2.68 |
+| rtt50-jit5-loss2 | 3.66 / 3.64 | 3.47 / 3.46 | 3.28 / 2.79 |
+| bottlenecks (1G, 1G + loss, 2G deep queue) | 0.88 / 0.88 / 1.72 | same | same |
+
+And on the real path with the slowed client, an adaptive sender's warm transfers got
+3.30–3.67 Gbit/s with 8M, 2.73–3.63 with 1M (loss up to 15%) and 3.19–3.56 with 512K, against
+2.68–2.89, 2.74–3.06 and 3.08–3.28 at a fixed 6 Gbit/s. A smaller default buffer trades the
+adaptive case for the overloaded one, so the default stays 8 MiB; with small receive batches
+(above) the overloaded client gains nearly as much without it. Shrinking the buffer only
+while the kernel keeps dropping (a sender that does not react) would add at most the
+remaining receive-call difference and the drop runs' surplus, a few percent by the numbers
+above; not done.
 
 Tried and removed: **client-side overload protection** (control protocols 4–5, removed in 6).
 Above a backlog of half the receive buffer's capacity in time (its size over the measured
@@ -507,8 +649,9 @@ Kept minimal, all additive:
   per symbol and recomputes the systematic constants (each a linear scan of the 477-entry
   table, about ten per symbol); the encoder now caches them in a private `SymbolParameters`
   field. A test checks equality with `source_packets`/`repair_packets`.
-* `SourceBlockDecoder::received_symbol_count()` and `source_symbol_count()`, used to decide
-  when to hand a decoder to a worker without triggering a synchronous decoding attempt.
+* `SourceBlockDecoder::received_symbol_count()` and `source_symbol_count()`; the client uses
+  the former for a decoder kept after a failed attempt (it counts that decoder's symbols
+  towards K).
 
 Block numbers: raptorq's `PayloadId` has an 8-bit source block number. The transport always
 uses 0 there and carries its own 32-bit block ID.
@@ -591,9 +734,60 @@ scenarios, full protection against none: loopback 7.38 / 9.64 Gbit/s (−23%), 1
 
 256 symbols became the default (window 512). The cost is in extra symbols at high loss (6.1%
 beyond K at 10% loss against 1.5%, overhead 17.9% against 12.7%): small blocks give per-block
-budgets and tail margins more relative variance to cover. That is a candidate for tuning
-(budgets and tail margins were tuned at 1024 symbols); the tables in the sections below were
-measured with 1024-symbol blocks unless they say otherwise.
+budgets and tail margins more relative variance to cover. Most of it was the tail's size
+("Tail margins at 256 symbols" below); the tables in the sections below were measured with
+1024-symbol blocks unless they say otherwise.
+
+### Tail margins at 256 symbols
+
+Per-block traces (Linux, 100 ms RTT, 2 rounds × 4 transfers per cell, `block send record` /
+`block receive record` joined per block; warm transfers; a block counts as tail when its first
+budget exceeds the transfer's bulk budget):
+
+| Cell | Beyond K | From tail margins | Bulk first budgets | Top-ups | Tail blocks |
+|---|---|---|---|---|---|
+| 256 symbols, 10% loss | 4.0–6.1% | 3.3–5.6% | 0.4–0.6% | ~0.1% | 283–447 of 776 |
+| 1024 symbols, 10% loss | 1.7–5.0% | 1.4–4.8% | 0.2–0.4% | ~0.05% | 61–139 of 194 |
+| 256 symbols, 2% loss | 2.5–3.1% | 2.1–2.9% | 0.1–0.3% | ~0.1% | 340–447 of 776 |
+
+Bulk budgets and top-ups cost little at either size. The tail cost more at 256 symbols for two
+reasons: each tail block's margin is twice as large relative to K (σ · sqrt(n p (1 − p)) / K
+grows as 1 / sqrt(K); at 10% loss 25–27 symbols, the 10% cap of `tail_max_margin`, against
+47–55 of 1024), and the tail held 37–58% of the transfer instead of about one round trip of
+blocks. The sender sized it from its pacing rate, 7.5–10 Gbit/s (the `--max-rate` cap: a
+sender limited by its own CPU never meets the queue or loss that would hold the rate down)
+while it achieved ~5.2 Gbit/s while busy, and from source bytes per block instead of the
+packets its budget takes (26% more at 10% loss). Both are now measured: the sending speed
+(`SendSpeed`, logged as `send_speed_mbps`) and `K / (1 − p)` packets per block; the sender
+statistics log `tail_blocks` per transfer. Windows spot check (one run each, 100 ms RTT, 10%
+loss, 3 transfers): beyond K 3.6–4.7% → 2.5–2.8%, no tail top-ups in either, sending speed
+3.6–4.0 Gbit/s against a pacing rate of 5.6–5.9. To be measured on Linux and in the matrix.
+
+### Defaults and the machine
+
+The performance defaults were measured on two machines (Linux i7-10700K: 256 KB L2 per core,
+16 MB L3; Windows i7-11850H: 1.25 MB L2, 24 MB L3), so the size of each gain is theirs. Each
+default was chosen so that it does not need re-tuning per machine: it is either below every
+current cache level it targets, scales with the machine, or depends on the path rather than
+the machine.
+
+| Default | What it depends on | On another machine |
+|---|---|---|
+| 256 source symbols per block | Memory touched by the coding jobs and the packet threads, against the shared last-level cache | Coding work per byte does not depend on the block size (within 5% from 256 to 1024 symbols, a property of the algorithm), so a larger cache only forgoes the fewer extra symbols that larger blocks need at high loss (1.5% against 6.1% beyond K at 10% loss). Only a much smaller cache (a few MB of last-level cache) could call for smaller blocks (`--block-symbols`, window scaled with it) |
+| Receive batch of 256 KiB (`udp::RECV_BATCH_BYTES`) | L2 cache per core | At or below the L2 of current x86 and ARM server cores (256 KB to 2 MB); a larger L2 makes the limit unnecessary but costs only a few more system calls (none measurable in the matrix). Without GRO, and on Windows (one datagram per call), it changes nothing |
+| Coding threads: half the CPUs | CPU count | Scales by itself; the reason for not using all of them (stalls and cache pressure on the packet threads) is not specific to one machine |
+| Socket buffer of 8 MiB | The data rate: it should hold more than the sender's 10 ms queue signal at the client's rate. Linux grants twice the request, 8–16 MiB of datagrams depending on per-packet overhead: ~20–40 ms at 3.5 Gbit/s, 7–13 ms at 10 Gbit/s | Raise it for clients above ~6 Gbit/s (`--socket-buffer`, and `net.core.rmem_max` on Linux). Smaller buffers cost adaptive transfers, larger ones cost an overloaded client (a full queue goes cold in the cache), so not without a reason |
+| Window of 512 blocks (~177 MB in flight) | The bandwidth-delay product | The path, not the machine: 10 Gbit/s at 140 ms RTT already needs more (`--window`) |
+| Rate control, budgets, tail margins | RTT, loss pattern, statistics | Independent of the machine; a sender limited by its own CPU is recognized at run time (sender-limited mode). Budgets and tail margins are still to re-tune for 256 symbols |
+| Linux receive memory returned per quarter of the buffer (drop runs, "Overload") | The kernel | The same in 5.15 and 6.12 (`forward_threshold = sk_rcvbuf >> 2`); no default relies on it |
+
+What differs between machines is how much an overloaded client loses (cache size, memory
+bandwidth), not whether the transport works: the receiving end discards the excess either
+way. To check a new kind of machine, compare the matrix with these docs and a slowed client
+against a fixed rate (`--client-cost 2us --fixed-rate --max-rate 6G` against the adaptive
+sender, with `transport::client::receiver=debug`): the receive thread's time per stored symbol
+should rise by no more than ~10% under overload, and `sudo perf stat -t` on `rqt-client-rx`
+shows whether cache misses are what grows.
 
 ### Cost of the data-channel protection
 
@@ -932,7 +1126,8 @@ slow sessions, and waited 427 / 4 ms; with the gap rule alone the second transfe
 tails hold fewer blocks), which lowers the average without the changes; the old build's fast
 first transfers wasted ~2.3%, the new ones ~3.7%. Part of that (~0.3 points, estimated) is
 the tail sized from the pacing rate (`tail_block_count`), which in sender-limited mode is
-1.25× the estimate (4.9 Gbit/s while ~3.3 were sent). No receive-buffer or queue drops in
+1.25× the estimate (4.9 Gbit/s while ~3.3 were sent); the tail is now sized from the speed
+the sender achieves ("Tail margins at 256 symbols"). No receive-buffer or queue drops in
 either build: the faster sender does not overrun the client; observed loss above 2% is the
 outages' variance (~14 outages per 0.7 s transfer, about ±0.75 points per transfer).
 
