@@ -603,7 +603,7 @@ impl TransferRx {
         drop(guard);
         let this = self.clone();
         let batch = vec![packet()];
-        rayon::spawn(move || this.decode(block, decoder, batch));
+        crate::coding::spawn(move || this.decode(block, decoder, batch));
     }
 
     fn decode(
@@ -634,7 +634,7 @@ impl TransferRx {
         *received += batch.len() as u32;
         state.decode_attempts += 1;
         drop(guard);
-        rayon::spawn(move || self.decode(block, decoder, batch));
+        crate::coding::spawn(move || self.decode(block, decoder, batch));
     }
 
     fn finish_block(&self, block: u32, mut data: Vec<u8>) {

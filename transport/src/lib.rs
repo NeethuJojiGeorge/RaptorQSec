@@ -9,6 +9,7 @@
 //! See the `doc/` directory of the repository for the protocol specification and design notes.
 
 pub mod client;
+pub mod coding;
 pub mod crypto;
 pub mod layout;
 pub mod netem;

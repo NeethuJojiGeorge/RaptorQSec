@@ -35,6 +35,10 @@ struct Cli {
     /// Log filter, e.g. `info` or `transport=debug` (default: $RUST_LOG or `info`).
     #[arg(long, global = true)]
     log: Option<String>,
+    /// Threads for RaptorQ encoding and decoding (default: half the CPUs). More can starve the
+    /// threads that send and receive packets, which then lose them.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    coding_threads: Option<u16>,
     #[command(subcommand)]
     command: Command,
 }
@@ -419,6 +423,9 @@ pub fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+    if let Some(threads) = cli.coding_threads {
+        transport::coding::set_threads(usize::from(threads));
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -479,6 +486,7 @@ async fn run_server(args: ServerArgs) -> Result<()> {
     }
 
     let server = Server::bind(config, store).await?;
+    tracing::info!("{}", coding_threads_line());
     let shutdown = server.shutdown_handle();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -487,6 +495,15 @@ async fn run_server(args: ServerArgs) -> Result<()> {
         }
     });
     server.run().await
+}
+
+/// "coding threads: N of M CPUs" (starts the coding pool).
+fn coding_threads_line() -> String {
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    format!(
+        "coding threads: {} of {cpus} CPUs",
+        transport::coding::threads()
+    )
 }
 
 /// Parses a socket buffer size (binary suffixes); 64 KiB to 1 GiB.
@@ -552,6 +569,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
         client.max_udp_payload(),
         format_duration(client.rtt())
     );
+    println!("{}", coding_threads_line());
     let options = FetchOptions {
         max_rate_bps: args.max_rate,
         block_symbols: args.block_symbols,
@@ -618,6 +636,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
             );
         }
     }
+    println!("{} (shared by server and client)", coding_threads_line());
     let mut totals = EmulationTotals::default();
     for run in 0..args.repeat {
         let object = ObjectId::Random {

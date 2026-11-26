@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Runs `transport bench` over a fixed matrix of emulated network paths and prints mean goodput,
-# symbols received beyond K and total overhead per scenario (Linux port of bench-matrix.ps1).
+# symbols received beyond K and total overhead per scenario (Linux port of bench-matrix.ps1),
+# and where the sent packets went, in percent of them: loss (observed), rxbuf (dropped by the
+# emulated receive buffer: the client did not keep up), pre_emu (never reached the emulator:
+# dropped by the kernel before the client read them).
 #
 #   scripts/bench-matrix.sh --label main
 #   scripts/bench-matrix.sh --only rtt50,rtt100-loss2 --extra "--interleave 4"
@@ -21,7 +24,7 @@ extra=""
 exe="$script_dir/../target/release/transport"
 
 usage() {
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
     echo "options: --label NAME --repeat N --size SIZE --only a,b --extra \"ARGS\" --exe PATH"
 }
 while [ $# -gt 0 ]; do
@@ -71,11 +74,13 @@ for entry in "${scenarios[@]}"; do
     read -r g_mean _ _ <<< "$(stats "${goodput[@]}")"
     read -r b_mean _ _ <<< "$(stats "${beyond[@]}")"
     read -r o_mean _ _ <<< "$(stats "${overhead[@]}")"
-    rows+=("$(printf '%s\t%s\t%.2f\t%s\t%.2f\t%s\t%.2f' "$label" "$name" "$g_mean" \
-        "$(printf '%.2f ' "${goodput[@]}")" "$b_mean" "$(printf '%.2f ' "${beyond[@]}")" "$o_mean")")
+    read -r loss rxbuf pre_emu <<< "$(loss_breakdown <<< "$out")"
+    rows+=("$(printf '%s\t%s\t%.2f\t%s\t%.2f\t%s\t%.2f\t%s\t%s\t%s' "$label" "$name" "$g_mean" \
+        "$(printf '%.2f ' "${goodput[@]}")" "$b_mean" "$(printf '%.2f ' "${beyond[@]}")" "$o_mean" \
+        "$loss" "$rxbuf" "$pre_emu")")
 done
 
 {
-    printf 'label\tscenario\tgbps_mean\tgbps_runs\tbeyondK\tbeyond_runs\toverhead\n'
+    printf 'label\tscenario\tgbps_mean\tgbps_runs\tbeyondK\tbeyond_runs\toverhead\tloss\trxbuf\tpre_emu\n'
     printf '%s\n' "${rows[@]}"
 } | print_table

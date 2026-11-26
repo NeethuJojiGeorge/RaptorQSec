@@ -23,6 +23,7 @@
 | `client/mod.rs` | `Client`: connect, binding, background tasks, `fetch` |
 | `client/receiver.rs` | Receive thread, `TransferRx` (per-block decoders, parallel decoding, feedback) |
 | `client/sink.rs` | Output sinks (memory, file, discard) |
+| `coding.rs` | Thread pool for block encoding and decoding (sized to leave CPUs for the packet threads) |
 
 ## Threads and tasks
 
@@ -35,7 +36,11 @@
   sessions: handles Bind datagrams, demultiplexed by session ID.
 * One sender thread per session (plain OS thread, crossbeam channels for commands). It builds,
   seals and sends every data packet of the session.
-* Block encoding runs on the rayon pool.
+* Block encoding runs on the coding pool (`coding.rs`, threads `rqt-coding-N`): half the
+  available CPUs by default (`--coding-threads`), shared with the client's decoding in the same
+  process. Not rayon's global pool, which has a thread per CPU: coding bursts then took every
+  CPU and the packet threads stalled long enough to overflow receive buffers (see "Linux
+  caveat").
 
 **Client**
 
@@ -44,8 +49,8 @@
 * One receive thread (own current-thread runtime): replay check, AES-GCM open, dispatch of
   symbols to the transfer's `TransferRx`. With network emulation, a second thread runs the
   emulated downlink and everything after it, and the receive thread only reads and admits.
-* Decoding runs on the rayon pool; decoded blocks are verified, written to the sink and hashed
-  in order on those worker threads.
+* Decoding runs on the coding pool; decoded blocks are verified, written to the sink and hashed
+  in order on those threads.
 
 ## Sender: window, scheduling, budgets
 
@@ -185,7 +190,7 @@ the matching `block receive record` (symbols received in total and when decoding
 
 `TransferRx` holds one slot per block: `Idle` → `Collecting(decoder)` → `Decoding { pending }`
 → `Done`. Below K symbols, symbols are inserted into raptorq's `SourceBlockDecoder` on the
-receive thread (cheap). The K-th symbol moves the decoder to a rayon worker for the decoding
+receive thread (cheap). The K-th symbol moves the decoder to a coding thread for the decoding
 attempt; symbols arriving meanwhile are queued and fed into a follow-up attempt if the first
 fails. This keeps the receive thread from blocking on Gaussian elimination.
 
@@ -304,8 +309,8 @@ data packets, T = 1352, K = 1024):
 | open one packet, AES-128-GCM / AES-256-GCM | 254 / 295 ns (5.1 / 4.4 GiB/s) | client receive thread |
 | ESI permutation, batches of 32 (as the sender uses it) | 40 ns per ESI (single calls 196 ns) | sender thread |
 | encode one source / repair symbol | 23 / 247 ns | sender thread |
-| encoder setup per block (plan cached) | 1.56 ms, 1.5 µs per source symbol | rayon workers |
-| decode a block with 10% repair symbols | 3.8 ms, 3.7 µs per symbol | rayon workers |
+| encoder setup per block (plan cached) | 1.56 ms, 1.5 µs per source symbol | coding threads |
+| decode a block with 10% repair symbols | 3.8 ms, 3.7 µs per symbol | coding threads |
 
 At ~3.8 Gbit/s on loopback (~340k packets/s) the sender thread has ~2.9 µs per packet:
 AES-256-GCM sealing is ~10% of that and the permutation ~1.4%; opening is a similar share of
@@ -372,8 +377,73 @@ of all packets (e.g. 100 ms RTT with 2% loss: 41% overhead, 7.8% beyond K), beca
 controller compensated overflow loss as if it were random and paced above what the client
 could take. The rate controller now tells the two apart (see "Rate control" and "Rate control
 under overflow" below), and the delay line uses a FIFO when delivery times arrive in order,
-which cuts the emulator's own per-datagram cost at long delays. (Pending confirmation on the
-Linux machine.)
+which cuts the emulator's own per-datagram cost at long delays.
+
+Linux rerun after these changes (`bench-matrix.sh`, 4 transfers per scenario): the bottleneck
+scenarios are fine (1 Gbit/s, with and without 2% loss: 2.1% beyond K, 4.2% observed loss with
+2% configured), and lossless emulated paths lose nothing at 4–5 Gbit/s. **Random loss is
+still not resolved**: observed loss (pooled from overhead and beyond K) was ~15% with 2%
+configured at 100 ms RTT, ~23% with 10%, ~16% with ±5 ms independent jitter and 2%, but only
+~3.4% with correlated jitter and 2%; beyond K 3.5–8.6% (Windows 0.7–3%). The same client takes
+4.7 Gbit/s without loss, so pacing above its capacity alone does not explain loss at
+~2.5 Gbit/s. Windows cannot reproduce it: there the sender never reaches its pacing target
+(`paced_ms` 0–3 of 750 ms, target 4.9 Gbit/s, delivered 3.4–4.1), so its own CPU limits the
+rate. Also, a warm 256 MiB transfer at 100 ms RTT lasts ~7 round trips, about one gain cycle,
+which leaves the overflow detection little time. The matrix scripts now show where the packets
+went (`loss`, `rxbuf`, `pre_emu`).
+
+**Diagnosis: the coding threads starved the packet threads.** Linux, 100 ms RTT with 2% loss
+unless noted, 4 transfers of 256 MiB per run, kernel counters around each run (`Udp:
+RcvbufErrors` in `/proc/net/snmp`, drops in `/proc/net/softnet_stat`), rayon's global pool of
+16 threads except in G:
+
+| Run | Receive-buffer drops per transfer | Observed loss | Goodput | User CPU |
+|---|---|---|---|---|
+| A adaptive | 29,978 / 0 / 55,110 / 59,772 | 14.3 / 2.0 / 22.5 / 23.4% | 1.38 / 2.64 / 1.98 / 1.95 Gbit/s | 23.9 s |
+| B adaptive, no loss | 0 | 0% | 1.85 / 4.06 / 4.02 / 4.13 | 7.7 s |
+| C 50 ms RTT, 2% | 5,234 / 0 / 4,599 / 20,118 | 4.4 / 2.0 / 4.1 / 10.7% | 1.93 / 2.94 / 2.88 / 2.47 | 22.3 s |
+| D fixed 2.5 Gbit/s | 0 | 2.0% | 2.04–2.10 | 13.0 s |
+| E fixed 4 Gbit/s | 17,073 / 0 / 0 / 33 | 9.4 / 2.1 / 2.0 / 2.0% | 2.24 / 2.67 / 2.67 / 2.56 | 18.9 s |
+| F fixed 4 Gbit/s, no loss | 0 | 0% | 3.12–3.24 | 6.9 s |
+| **G adaptive, 4 coding threads** | **0** | **2.0%** | 1.64 / 3.15 / 3.00 / 3.08 | 12.9 s |
+| H 50 ms RTT, no loss, no protection | 25,401 / 7,809 / 23,320 / 0 | 11.0 / 3.6 / 10.1 / 0% | 2.08 / 4.22 / 3.30 / 5.13 | 13.1 s |
+
+The kernel dropped nothing; all extra loss was the emulated receive buffer. In A the delay line
+was 20–44 ms late ("delivered items late", ~6,000 datagrams each time) throughout the transfers
+with drops and not at all in transfer 2, which had none.
+
+* Without loss every block arrives complete and raptorq copies it out; with any loss each block
+  needs a real decode (here ~6–8 ms of CPU: user time 7.7 → 12.9 s for the 776 blocks of a run).
+  Server encoding and client decoding shared rayon's global pool, one thread per logical CPU.
+  When a burst of blocks needed coding, the pool took every CPU, and the delivery thread waited
+  for one, or for the transfer's state lock held by a preempted coding thread, for tens of
+  milliseconds: the receive buffer overflowed.
+* Drops make blocks lose more, so decodes need more repair symbols, and top-ups need encoder
+  rebuilds: more coding work, more stalls. Once in that state a transfer stayed there (A: 3 of
+  4 transfers; user CPU 23.9 s against 12.9 s with 4 coding threads).
+* With 4 coding threads the same scenario had no drops and the best goodput of all lossy runs.
+  Fixed pacing at 2.5 Gbit/s also stayed clean, at 4 Gbit/s only the first transfer overflowed.
+* The rate controller amplified it. After each stall the delivery thread catches up at full
+  speed, and those delivery samples (up to 9.6 Gbit/s while ~3 Gbit/s was delivered) set the
+  windowed-maximum bandwidth, so the sender paced at its 10 Gbit/s cap. The first drain phase
+  after startup lost 49%, all of it overflow, and became the random-loss floor until the next
+  drain phase (compensation ×2).
+* Windows (the same 8-core/16-thread topology) showed no late deliveries. Its sender is slower
+  (see above), which limits how much coding work runs at once; whether its scheduler also
+  favors the packet threads was not examined.
+
+Fix: encoding and decoding run on their own pool (`coding.rs`), by default half the available
+CPUs (8 of 16 here; `--coding-threads` overrides it), so the packet threads always find a CPU.
+This applies beyond the emulator: without emulation the client's receive thread delivers the
+symbols itself and takes the same state lock. On Windows (interleaved, 2 rounds × 4 transfers,
+8 against 16 coding threads) nothing got slower: warm goodput loopback 3.77 → 4.05 Gbit/s,
+50 ms RTT 3.64 → 3.74, 100 ms RTT with 2% loss 2.84 → 2.91, with 10% loss 2.54 → 2.63 (and
+768 receive-buffer drops → 0, the only drops of the run), the other scenarios within noise;
+behind the 1 Gbit/s bottleneck beyond K was 2.2–3.2% either way (it varies that much between
+runs of the same build). Pending confirmation on the Linux machine. Not
+changed yet, to be revisited with the Linux results: delivery samples are not bounded by the
+rate at which those packets were sent (BBR bounds them, for the same reason), and a drain phase
+whose loss is overflow can still set the random floor.
 
 ### Rate control under overflow
 

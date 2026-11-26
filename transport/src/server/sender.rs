@@ -792,7 +792,7 @@ impl SessionSender {
         let layout = transfer.layout;
         let done = self.prepared_tx.clone();
         self.encoding += 1;
-        rayon::spawn(move || {
+        crate::coding::spawn(move || {
             let result = encode_block(source.as_ref(), &layout, block_id);
             let _ = done.send(PreparedBlock {
                 transfer_id,

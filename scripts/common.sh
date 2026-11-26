@@ -36,6 +36,33 @@ observed_losses() {
     grep -oE 'observed loss [0-9.]+%' | grep -oE '[0-9.]+' || true
 }
 
+# Sums the first number of every match of the extended regex $1 in the output on stdin
+# (e.g. '[0-9]+ sent by server'); prints 0 if nothing matches.
+sum_matches() {
+    { grep -oE "$1" || true; } | awk '{ match($0, /[0-9]+/); s += substr($0, RSTART, RLENGTH) }
+        END { printf "%.0f\n", s }'
+}
+
+# Prints where the server's data packets went, over all transfers of a `bench` output on
+# stdin, as "loss rxbuf pre_emu" in percent of the packets the server sent: observed loss,
+# emulated receive-buffer drops, and packets that never reached the emulator (dropped by the
+# kernel before the client read them; slightly negative from control packets is noise).
+# "- - -" without emulation.
+loss_breakdown() {
+    local out sent offered drops received
+    out=$(cat)
+    sent=$(sum_matches '[0-9]+ sent by server' <<< "$out")
+    offered=$(sum_matches 'downlink [0-9]+ packets' <<< "$out")
+    drops=$(sum_matches '[0-9]+ receive-buffer drops' <<< "$out")
+    received=$(sum_matches '[0-9]+ symbols received' <<< "$out")
+    if [ "$sent" -eq 0 ] || [ "$offered" -eq 0 ]; then
+        echo "- - -"
+        return
+    fi
+    awk -v s="$sent" -v o="$offered" -v d="$drops" -v r="$received" \
+        'BEGIN { printf "%.2f %.2f %.2f\n", (s - r) * 100 / s, d * 100 / s, (s - o) * 100 / s }'
+}
+
 # Prints "mean sd n" of the numbers in the arguments ("nan nan 0" if there are none).
 stats() {
     printf '%s\n' "$@" | awk 'NF { s += $1; ss += $1 * $1; n++ }

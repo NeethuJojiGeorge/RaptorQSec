@@ -3,6 +3,12 @@
 Build: `cargo build --release -p transport` (binary `target/release/transport`).
 Logging goes to stderr; set `--log debug` or `RUST_LOG`.
 
+Every command accepts `--coding-threads N`: threads for RaptorQ encoding and decoding (default
+half the CPUs; `bench` runs server and client in one process, so they share them). More threads
+than that let coding bursts occupy every CPU, and the threads that send and receive packets
+then stall long enough to overflow receive buffers (measured on Linux: see "Linux caveat" in
+`doc/design.md`). `bench` and `get` print the number in use.
+
 ## Certificates
 
 ```
@@ -248,7 +254,8 @@ datagrams wait in an emulated receive buffer as large as the receive buffer the 
 the client's socket (`--socket-buffer`, default 8 MiB), and the overflow is dropped like a
 kernel drops it, shown as `receive-buffer drops`. Without this
 bound the backlog grew without limit and turned client overload into hundreds of milliseconds
-of delay.
+of delay. Receive-buffer drops with a sender that is not faster than usual point at a
+delivery thread that could not get a CPU: compare `--coding-threads` settings.
 
 **Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in
 bursts: in a *bad* state every packet is lost, in a *good* state none (netem's `gemodel` with

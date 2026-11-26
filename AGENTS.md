@@ -61,6 +61,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-matrix.ps1 -La
   and run both back to back: single runs vary by about ±10% on this machine.
 * Judge waste by "symbols received vs source symbols" (`beyondK`), not total overhead: total
   overhead includes the emulated loss, which varies a lot between runs with burst loss.
+* The matrix also shows where the sent packets went: `loss` (observed), `rxbuf` (emulated
+  receive-buffer drops: the client did not keep up) and `pre_emu` (never reached the emulator:
+  dropped by the kernel). If observed loss is well above the configured loss and neither
+  column accounts for it, the cause is elsewhere; look at the sender and rate debug logs.
 * `--log "error,transport::server::sender=debug"` prints per-transfer sender statistics
   (top-ups, timeout top-ups, idle time with every block waiting and the part of it in the
   tail, pacing time, final estimates).
@@ -139,6 +143,12 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Sender: every block in the `sendable` set holds an encoder; `encoded`, `encoding`,
   `preparing_new` and `unstarted` counters must stay consistent with the slots (see
   `release_slot`, `install_prepared`, `emit`).
+* Encoding and decoding go through `coding::spawn` (own pool, default half the CPUs,
+  `--coding-threads`), never `rayon::spawn`: rayon's global pool has a thread per CPU, and on
+  Linux coding bursts then stalled the delivery/receive thread for 20–44 ms (CPU, or the
+  transfer's state lock held by a preempted coding thread). That overflowed the receive buffer
+  (15–23% extra loss with 2% configured), and the extra loss made more coding work. With 4
+  coding threads instead of 16 the same scenario lost nothing extra.
 * Network emulation (`netem.rs`) must stay client-side and opt-in (`ClientConfig::impairment`);
   its delay lines are unbounded without a bottleneck queue limit.
 * The `insecure-bench` feature (switches in `crypto/insecure.rs`, checked only in
@@ -163,6 +173,10 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   emulator line. Before that bound existed, the overload queued without limit (sender idle,
   late feedback); "delay line delivered items late" (`transport::netem=debug`) and a large
   sender `idle_ms` are the signs if it ever reappears (`doc/design.md`, "Linux caveat").
+  Receive-buffer drops that appear with random loss but not without it, at the same rate, point
+  at the delivery thread waiting for a CPU (coding work); compare `--coding-threads` values and
+  the user CPU time (`time`) of the runs. Kernel drops before the emulator show in the matrix
+  column `pre_emu`, and on Linux in `RcvbufErrors` (`/proc/net/snmp`).
 * Socket buffers: `DataSocket::bind` reads back what the OS granted (Linux reports twice the
   usable size and caps requests at `net.core.rmem_max`/`wmem_max`; Windows grants anything up
   to `MAX_SOCKET_BUFFER`, 1 GiB, beyond which C `int` sizes overflow) and warns when it got

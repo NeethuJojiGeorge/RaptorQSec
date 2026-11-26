@@ -1,7 +1,10 @@
 <#
 .SYNOPSIS
     Runs `transport bench` over a fixed matrix of emulated network paths and prints mean
-    goodput, symbols received beyond K and total overhead per scenario.
+    goodput, symbols received beyond K and total overhead per scenario, and where the sent
+    packets went, in percent of them: loss (observed), rxbuf (dropped by the emulated receive
+    buffer: the client did not keep up), pre_emu (never reached the emulator: dropped by the
+    kernel before the client read them).
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-matrix.ps1 -Label main
@@ -40,6 +43,13 @@ $only = @($OnlyList -split "," | Where-Object { $_ })
 
 function Split-Args([string]$text) { @($text -split " " | Where-Object { $_ }) }
 
+# Sum of the first capture group of every match of $pattern in $text.
+function Get-Sum([string]$text, [string]$pattern) {
+    $sum = [long]0
+    foreach ($m in [regex]::Matches($text, $pattern)) { $sum += [long]$m.Groups[1].Value }
+    $sum
+}
+
 $rows = @()
 foreach ($name in $scenarios.Keys) {
     if ($only.Count -gt 0 -and -not ($only -contains $name)) { continue }
@@ -55,6 +65,17 @@ foreach ($name in $scenarios.Keys) {
     foreach ($m in [regex]::Matches($out, "\(([+-][0-9.]+)% vs source symbols\)")) { $beyond += [double]$m.Groups[1].Value }
     foreach ($m in [regex]::Matches($out, "overhead ([0-9.]+)%")) { $overhead += [double]$m.Groups[1].Value }
     if ($goodput.Count -eq 0) { Write-Host "$name FAILED:`n$out"; continue }
+    # Where the sent packets went, in percent of them (pooled over the transfers).
+    $sent = Get-Sum $out "(\d+) sent by server"
+    $offered = Get-Sum $out "downlink (\d+) packets"
+    $received = Get-Sum $out "(\d+) symbols received"
+    $drops = Get-Sum $out "(\d+) receive-buffer drops"
+    $loss = "-"; $rxbuf = "-"; $preEmu = "-"
+    if ($sent -gt 0 -and $offered -gt 0) {
+        $loss = (($sent - $received) * 100.0 / $sent).ToString("0.00")
+        $rxbuf = ($drops * 100.0 / $sent).ToString("0.00")
+        $preEmu = (($sent - $offered) * 100.0 / $sent).ToString("0.00")
+    }
     $rows += [pscustomobject]@{
         label       = $Label
         scenario    = $name
@@ -63,6 +84,9 @@ foreach ($name in $scenarios.Keys) {
         beyondK     = [math]::Round(($beyond | Measure-Object -Average).Average, 2)
         beyond_runs = ($beyond | ForEach-Object { $_.ToString("0.00") }) -join " "
         overhead    = [math]::Round(($overhead | Measure-Object -Average).Average, 2)
+        loss        = $loss
+        rxbuf       = $rxbuf
+        pre_emu     = $preEmu
     }
 }
 $rows | Format-Table -AutoSize | Out-String -Width 200
