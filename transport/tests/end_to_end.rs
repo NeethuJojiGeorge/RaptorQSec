@@ -105,15 +105,17 @@ async fn random_object_without_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overloaded_client_completes_against_a_sender_that_ignores_it() {
     // A client slowed to ~25,000 stored symbols per second (0.3 Gbit/s), a sender at a fixed
-    // 400 Mbit/s (a fixed rate ignores the client's reports): the client discards what it
-    // cannot take, starts no new blocks while behind, and the refused blocks are repaired by
-    // top-ups. A 1 MiB buffer holds ~30 ms at that speed, so it fills within the transfer.
+    // 400 Mbit/s (a fixed rate ignores the client's reports): the (emulated) receive buffer
+    // drops what the client cannot take, and top-ups repair the blocks. A 1 MiB buffer holds
+    // ~30 ms at that speed, so it fills within the transfer.
     let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
     let mut config = client_config(&server);
     config.socket_buffer = 1 << 20;
-    let mut impairment = Impairment::downlink(LinkProfile::default());
-    impairment.client_cost = Duration::from_micros(40);
-    config.impairment = Some(impairment);
+    config.client_cost = Duration::from_micros(40);
+    config.impairment = Some(Impairment::downlink(LinkProfile {
+        delay: Duration::from_millis(1),
+        ..LinkProfile::default()
+    }));
     let client = Client::connect(config).await.unwrap();
     let report = fetch(
         &client,
@@ -125,7 +127,8 @@ async fn overloaded_client_completes_against_a_sender_that_ignores_it() {
     )
     .await;
     assert_eq!(report.verification, Verification::RandomStream);
-    assert!(client.overload_drops() > 0, "{:?}", report.counters);
+    let (downlink, _) = client.emulation_stats().expect("emulation active");
+    assert!(downlink.receive_drops > 0, "{downlink:?}");
     client.close().await;
 }
 

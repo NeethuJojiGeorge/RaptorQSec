@@ -459,8 +459,6 @@ struct SessionSender {
     app_limited: bool,
     last_send_error: Option<Instant>,
     counters: SessionCounters,
-    /// The client's overload drops reported so far.
-    overload_drops: u64,
 }
 
 impl SessionSender {
@@ -512,7 +510,6 @@ impl SessionSender {
             app_limited: true,
             last_send_error: None,
             counters: SessionCounters::default(),
-            overload_drops: 0,
         }
     }
 
@@ -628,15 +625,6 @@ impl SessionSender {
                 // Packets queued in the current send batch already carry their numbers; they
                 // were paced at the previous rate but are few (one GSO batch).
                 let next_pn = self.next_pn.load(Ordering::Relaxed);
-                // The client discarded packets because it was overloaded: it, not this
-                // sender's CPU or the path, is the limit (the client copes on its own; this
-                // only ends pacing above the estimate, see `on_receiver_overload`).
-                if stats.overload_drops > self.overload_drops {
-                    self.counters.receiver_overload_drops +=
-                        stats.overload_drops - self.overload_drops;
-                    self.overload_drops = stats.overload_drops;
-                    self.rate.on_receiver_overload();
-                }
                 self.rate
                     .on_stats(Instant::now(), &stats, self.app_limited, rtt, next_pn);
                 self.app_limited = false;
@@ -739,7 +727,6 @@ impl SessionSender {
                     session_idle_at_start: self.counters.idle,
                     session_idle_tail_at_start: self.counters.idle_tail,
                     session_paced_at_start: self.counters.paced,
-                    session_overload_drops_at_start: self.counters.receiver_overload_drops,
                     thread_usage_at_start: ThreadUsage::now(),
                     ..TransferCounters::default()
                 },
@@ -1275,10 +1262,6 @@ impl SessionSender {
                 .paced
                 .saturating_sub(counters.session_paced_at_start))
             .as_millis() as u64,
-            client_overload_drops = self
-                .counters
-                .receiver_overload_drops
-                .saturating_sub(counters.session_overload_drops_at_start),
             rate_mbps = (self.rate.rate_bps() / 1e6) as u64,
             loss_estimate = format_args!("{:.4}", self.rate.loss_estimate()),
             rtt_ms = self.rtt.as_secs_f64() * 1e3,
@@ -1297,8 +1280,6 @@ struct SessionCounters {
     idle_tail: Duration,
     /// Time spent waiting for the pacer.
     paced: Duration,
-    /// Packets the client discarded because it was overloaded (from its reports).
-    receiver_overload_drops: u64,
 }
 
 /// Per-transfer statistics, logged at debug level when the transfer completes.
@@ -1314,7 +1295,6 @@ struct TransferCounters {
     session_idle_at_start: Duration,
     session_idle_tail_at_start: Duration,
     session_paced_at_start: Duration,
-    session_overload_drops_at_start: u64,
     /// The sender thread's CPU time, context switches and page faults at the start (Linux).
     thread_usage_at_start: Option<ThreadUsage>,
 }

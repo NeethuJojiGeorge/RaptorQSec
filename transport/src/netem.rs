@@ -67,7 +67,6 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -294,11 +293,6 @@ pub struct Impairment {
     pub downlink: LinkProfile,
     /// Client to server.
     pub uplink: LinkProfile,
-    /// Extra work per stored symbol on the emulated client's delivery thread (busy waiting,
-    /// so it competes for the CPU like real work): a slower client, so that a sender can
-    /// overload it where the client is otherwise the faster side (Windows). Discarded symbols
-    /// cost nothing extra, as they cost a real client little. Testing aid.
-    pub client_cost: Duration,
 }
 
 impl Impairment {
@@ -307,7 +301,6 @@ impl Impairment {
         Impairment {
             downlink: profile.clone(),
             uplink: profile,
-            client_cost: Duration::ZERO,
         }
     }
 
@@ -316,12 +309,11 @@ impl Impairment {
         Impairment {
             downlink: profile,
             uplink: LinkProfile::default(),
-            client_cost: Duration::ZERO,
         }
     }
 
     pub fn is_transparent(&self) -> bool {
-        self.downlink.is_transparent() && self.uplink.is_transparent() && self.client_cost.is_zero()
+        self.downlink.is_transparent() && self.uplink.is_transparent()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -695,7 +687,7 @@ impl<T: Send + 'static> DelayLine<T> {
     /// buffer), as a real receiver learns from kernel receive timestamps.
     pub fn spawn_with_task(
         link: Arc<Mutex<Link>>,
-        receive_buffer: Option<ReceiveBuffer>,
+        receive_buffer: Option<usize>,
         deliver: impl FnMut(T, Duration) + Send + 'static,
     ) -> (DelayLine<T>, tokio::task::JoinHandle<()>) {
         let (queue, pending) = unbounded_channel();
@@ -913,15 +905,6 @@ fn pick_up<T>(pending: &mut UnboundedReceiver<Scheduled<T>>, schedule: &mut Sche
     open
 }
 
-/// A receive buffer in front of a delay line's receiver ([`DelayLine::spawn_with_task`]).
-pub struct ReceiveBuffer {
-    /// Capacity in bytes.
-    pub bytes: usize,
-    /// Accumulates the nanoseconds the delivery loop is busy (its schedule and `deliver`): the
-    /// receiver's work on its thread, from which it measures how fast it can process.
-    pub busy_ns: Arc<AtomicU64>,
-}
-
 /// Load of the emulated receiving application is logged this often (debug level).
 const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -993,11 +976,9 @@ impl LoadMeter {
 async fn deliver_loop<T>(
     mut pending: UnboundedReceiver<Scheduled<T>>,
     link: Arc<Mutex<Link>>,
-    receive_buffer: Option<ReceiveBuffer>,
+    receive_buffer: Option<usize>,
     mut deliver: impl FnMut(T, Duration),
 ) {
-    let busy_ns = receive_buffer.as_ref().map(|buffer| buffer.busy_ns.clone());
-    let receive_buffer = receive_buffer.map(|buffer| buffer.bytes);
     let mut schedule = Schedule::new();
     // Datagrams past their delivery time that `deliver` has not taken yet (the receive buffer).
     let mut arrived: VecDeque<Scheduled<T>> = VecDeque::new();
@@ -1046,9 +1027,6 @@ async fn deliver_loop<T>(
         if let Some(load) = &mut load {
             let done = Instant::now();
             load.add(scheduled - started, done - scheduled, delivered, done);
-            if let Some(busy_ns) = &busy_ns {
-                busy_ns.fetch_add((done - started).as_nanos() as u64, Ordering::Relaxed);
-            }
         }
         if late > 0 && (arrived.is_empty() || last_late_log.elapsed() >= Duration::from_secs(1)) {
             tracing::debug!(
@@ -1737,12 +1715,8 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         // A receive buffer of 20 datagrams: a receiver that keeps up never fills it, even with
         // several datagrams falling due at once under jitter.
-        let buffer = ReceiveBuffer {
-            bytes: 2000,
-            busy_ns: Arc::new(AtomicU64::new(0)),
-        };
         let (line, _task) =
-            DelayLine::spawn_with_task(link.clone(), Some(buffer), move |sent: Instant, _| {
+            DelayLine::spawn_with_task(link.clone(), Some(2000), move |sent: Instant, _| {
                 let _ = tx.send((sent, Instant::now()));
             });
         for _ in 0..200 {
@@ -1931,14 +1905,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn receive_buffer_drops_what_a_slow_receiver_cannot_take() {
-        for (capacity, delivered_count) in [(None, 100), (Some(1000), 10)] {
+        for (receive_buffer, delivered_count) in [(None, 100), (Some(1000), 10)] {
             let link = Link::shared(LinkProfile::default());
             let (tx, mut rx) = unbounded_channel();
-            let busy_ns = Arc::new(AtomicU64::new(0));
-            let receive_buffer = capacity.map(|bytes| ReceiveBuffer {
-                bytes,
-                busy_ns: busy_ns.clone(),
-            });
             let (line, task) =
                 DelayLine::spawn_with_task(link.clone(), receive_buffer, move |i: u32, _| {
                     let _ = tx.send(i);
@@ -1959,8 +1928,6 @@ mod tests {
             let stats = link.lock().unwrap().stats();
             assert_eq!(stats.receive_drops, u64::from(100 - delivered_count));
             assert_eq!(stats.delivered(), u64::from(delivered_count));
-            // The receiver's busy time is measured behind a receive buffer.
-            assert_eq!(busy_ns.load(Ordering::Relaxed) > 0, capacity.is_some());
         }
     }
 }

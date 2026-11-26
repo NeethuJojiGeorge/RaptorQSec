@@ -1,4 +1,4 @@
-# Protocol specification (control version 5, data packet version 1)
+# Protocol specification (control version 6, data packet version 1)
 
 Version history:
 
@@ -9,9 +9,13 @@ Version history:
   advertised in `ClientHello::early_packets` (§4);
 * control protocol 4 added `SessionStats::{receive_limit_bps, overload_drops}`: the client's
   own rate limit and the packets it discarded because it was overloaded;
-* control protocol 5 removes `SessionStats::receive_limit_bps`: the client protects itself by
+* control protocol 5 removed `SessionStats::receive_limit_bps`: the client protected itself by
   discarding, without asking the sender to slow down (a sender reacts a round trip late, and
-  many packets arrive meanwhile).
+  many packets arrive meanwhile);
+* control protocol 6 removes `SessionStats::overload_drops` (`SessionStats` is as in version
+  3): an overloaded client lets its receive buffer drop the excess, which the sender sees as
+  loss. Discarding on its own and counting it as received hid the overload from the sender's
+  rate control and cost an adaptive sender's transfers 14% of goodput.
 
 All integers are big-endian unless stated otherwise. Source of truth: `transport/src/wire/`.
 
@@ -52,12 +56,12 @@ defines the encoding.
 
 | Message | Direction | Fields |
 |---|---|---|
-| `Hello(ClientHello)` | C→S | `version`=5, `auth_token: Option<String>`, `aead: Vec<AeadAlgorithm>` (preference order), `max_udp_payload: u16`, `early_packets: u32` (pre-feedback buffer, §4) |
+| `Hello(ClientHello)` | C→S | `version`=6, `auth_token: Option<String>`, `aead: Vec<AeadAlgorithm>` (preference order), `max_udp_payload: u16`, `early_packets: u32` (pre-feedback buffer, §4) |
 | `Hello(ServerHello)` | S→C | `version`, `session_id: u64` (random, non-zero), `data_port: u16`, `aead` (chosen), `max_udp_payload` (negotiated, `<=` client's) |
 | `Error { message }` | S→C | Session rejected (version, authentication, no common AEAD). |
 | `BindConfirm { challenge: [u8; 16] }` | C→S | Echo of a BindAck challenge (§3). |
 | `DataPathReady { client_addr }` | S→C | The data channel to `client_addr` is validated. |
-| `Stats(SessionStats)` | C→S | Every feedback interval (default 10 ms), normally as a datagram: `highest_pn`, `packets`, `bytes` (cumulative authenticated server→client datagrams), `timestamp_us` (receiver clock), `reorder_distance` (largest `highest_pn − pn` of a late packet since the previous `Stats`), `settled_pn` and `settled_packets` (below), `overload_drops: u64` (below). |
+| `Stats(SessionStats)` | C→S | Every feedback interval (default 10 ms), normally as a datagram: `highest_pn`, `packets`, `bytes` (cumulative authenticated server→client datagrams), `timestamp_us` (receiver clock), `reorder_distance` (largest `highest_pn − pn` of a late packet since the previous `Stats`), `settled_pn` and `settled_packets` (below). |
 
 `settled_pn` is a non-decreasing packet number that trails `highest_pn` by more than the
 recent reordering depth (receiver: 1.25 × the decaying reordering maximum + 64 packets), and
@@ -65,14 +69,6 @@ recent reordering depth (receiver: 1.25 × the decaying reordering maximum + 64 
 `settled_pn` (computed from the replay bitmap). Packets that far behind are either received
 or lost for good, so senders measure loss as `1 − Δsettled_packets / Δsettled_pn`, free of the
 apparent loss that reordered, still-in-flight packets would cause.
-
-`overload_drops` counts, cumulatively, data packets the client discarded unprocessed because
-it was overloaded: packets that waited too long in its receive buffer (discarded before
-decryption) and symbols of new blocks it did not start. They did arrive, so they are included
-in `packets`, `bytes` and the settled counters, and loss measured with those counters is the
-path's alone; an increase tells the sender that the client, not the path or its own CPU, is
-the limit. The client protects itself without relying on the field being acted upon (a sender
-may ignore it, or the reports may be lost).
 
 The data channel uses UDP port `data_port` at the IP address of the QUIC server.
 

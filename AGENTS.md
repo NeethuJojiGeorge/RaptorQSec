@@ -146,25 +146,17 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   for sinks that keep nothing, which the sender's `within_run_ahead` (two windows past the
   completed prefix) bounds; late packets of finished transfers never enter the early buffer.
   `FileSink` opens its file for reading too.
-* Client overload protection (`client/receiver.rs`, design.md "Overload protection"): the
-  client protects itself by discarding, and asks nothing of the sender (it would react a
-  round trip late; an announced rate limit was tried and removed in control protocol 5).
-  Datagrams past the stale threshold are discarded *before* decryption and must not touch the
-  replay window or `highest_pn` (they are unauthenticated); discarded and refused datagrams
-  count as received (`packets`, `bytes`, settled counters) and in `overload_drops`, never as
-  loss, or the sender's random-loss compensation would add repair for the client's own drops.
-  Thresholds are shares of the receive buffer's capacity in time (`REFUSE_FILL`,
-  `STALE_FILL` × buffer size / processing speed): fixed millisecond thresholds discarded on
-  stalls the buffer absorbs (2.8% self-inflicted loss at 2 Gbit/s with 100 ms RTT). The
-  processing speed (`SpeedMeter`) counts only stored symbols per busy second; cheap
-  datagrams counted as processed made it look up to twice as high. The backlog must not
-  overstate the wait: the real path measures it on Linux with `SIOCGSTAMPNS`
-  (`DataSocket::last_receive_delay`); the fallback elsewhere (time since the socket was last
-  empty) is an upper bound, and a receive call that had to wait for its first datagram has
-  none (counting the gap between transfers as backlog halved plain-loopback goodput). Judge
-  changes with a client slower than the sender (`--client-cost`, `--fixed-rate`) against the
-  same build with the mechanisms disabled, and by "decode attempts (... from source symbols
-  alone)" in the bench report: blocks that lost nothing need no decoding.
+* An overloaded client (design.md, "Overload") lets its receive buffer drop the excess, and
+  those drops must stay visible to the sender as loss: its rate control recognizes loss that
+  grows with the rate as overflow and slows down. Client-side protection (refusing new
+  blocks, discarding stale datagrams, counting both as received) was tried in control
+  protocols 4–5 and removed in 6: it hid the overload from the sender, held the backlog just
+  under the sender's 10 ms queue signal, and cost an adaptive sender's warm transfers 14% of
+  goodput (2.74–2.95 against 3.06–3.39 Gbit/s, overhead 28–44% against 3–8%); against a fixed
+  rate it gained nothing. An announced rate limit (protocol 4) did not help either. Judge
+  overload changes with a client slower than the sender (`--client-cost`, with and without
+  emulation) under an adaptive sender as well as a fixed rate, and by "decode attempts (...
+  from source symbols alone)" in the bench report: blocks that lost nothing need no decoding.
 * Block size and the cache (design.md, "Block size and the cache"): the default is 256 source
   symbols per block (window 512 blocks). With 1024 symbols, concurrent encoding and decoding
   pushed the packet threads' data out of the CPU cache: every packet cost the sender and the
@@ -274,8 +266,7 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   more (Windows: 44–48% against 35–41% of wall time at ~290,000 datagrams per second), which a
   real receiver pays too. The emulator's delivery thread spins through the last millisecond
   before each delivery time (timer precision), so at Gbit/s rates its CPU share exceeds its
-  busy share. `transport::client::receiver=debug` logs the client's measured processing
-  speed, backlog, thresholds and discards every 200 ms (`client receive load`).
+  busy share.
 * Per-thread costs on Linux: the sender statistics (`transport::server::sender=debug`) carry
   the sender thread's `thread_cpu_ms`, context switches and page faults per transfer
   (`util::ThreadUsage`, `getrusage(RUSAGE_THREAD)`): CPU time well below the busy time
@@ -289,10 +280,13 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   `scripts/common.sh` checks the limits up front, using `--socket-buffer` from the arguments
   it is given (`PROC_NET_CORE` overrides `/proc/sys/net/core` for testing).
 * An overloadable client where the sender is the slower side (Windows, and Linux with
-  256-symbol blocks): `--client-cost 3.5us` (busy wait per stored symbol on the emulated
-  delivery thread, `Impairment::client_cost`; ~2.3 Gbit/s on Windows) with `--fixed-rate`
-  (a fixed rate ignores the client). The bench report then shows `client overloaded: ...`;
+  256-symbol blocks): `--client-cost 2us` (busy wait per stored symbol on the thread that
+  processes data packets, `ClientConfig::client_cost`; with or without emulation, and it
+  does not turn emulation on; 2 µs gave ~3.5 Gbit/s on the Linux testbed, 3.5 µs ~2.3 on
+  Windows) with `--fixed-rate` (a fixed rate ignores the client) or adaptive.
   `overloaded_client_completes_against_a_sender_that_ignores_it` (end-to-end) covers it.
+  Without emulation the kernel's drops show only in `RcvbufErrors` (`/proc/net/snmp`) and
+  as loss in the bench report.
 * `tests/decode_order.rs` (ignored; run with `--release ... -- --ignored --nocapture`) compares
   decoding cost and failure rate for consecutive vs permuted repair ESIs.
 * `netem::Link::with_seed` gives deterministic link decisions for unit tests.
@@ -375,8 +369,12 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
 * Waste with 256-symbol blocks at high loss: 6.1% symbols beyond K at 10% loss and 100 ms RTT
   (1.5% with 1024 symbols). Budgets, top-ups and tail margins were tuned at 1024 symbols;
   smaller blocks have more relative loss variance per block. Re-tune them (judge by "beyond
-  K" over the matrix), and re-check the overload protection on Linux with a slowed client
-  (`--client-cost`): at 256 symbols that machine's sender can no longer outrun the client.
+  K" over the matrix).
+* Overload against a fixed rate: a client slowed to ~3.5 Gbit/s got 2.20–2.75 Gbit/s from a
+  sender at a fixed 6–8 Gbit/s with emulation (design.md, "Overload"): it processed fewer
+  symbols per second than unloaded, ~1 µs per excess arrival, possibly the emulator's own
+  per-arrival work. Measure the same without emulation (`--client-cost` alone); if the real
+  path keeps its capacity, the loss is an emulator artifact.
 * Rate control: delay-based congestion signal, ECN, fairness tests with competing flows (the
   emulator's `--link-rate`/`--queue-limit` bottleneck is a starting point).
 * Burst loss of ~1 ms costs about 1.5% extra symbols with high variance. Explained (not a

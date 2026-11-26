@@ -20,9 +20,9 @@ use crate::object::ObjectId;
 
 /// QUIC/TLS application protocol name.
 pub const ALPN: &[u8] = b"rqt/1";
-/// Control protocol version (5: `SessionStats` carries the receiver's overload drops; version 4
-/// also carried a rate limit announced by the receiver).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// Control protocol version (6: `SessionStats` as in version 3; versions 4 and 5 carried the
+/// receiver's overload drops, and version 4 a rate limit announced by the receiver).
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Upper bound on the encoded size of a single control message.
 pub const MAX_MESSAGE_LEN: usize = 1 << 20;
 /// Default number of data packets of not yet registered transfers a client buffers (and
@@ -79,11 +79,6 @@ pub struct SessionStats {
     /// Authenticated packets received with packet numbers up to `settled_pn`; loss measured
     /// with these counters has no reordering artifacts.
     pub settled_packets: u64,
-    /// Data packets the receiver discarded unprocessed because it was overloaded, so far: those
-    /// that waited too long in its receive buffer, and symbols of new blocks it did not start.
-    /// They arrived, so `packets`, `bytes` and the settled counters include them, and loss
-    /// measured with those counters is the path's alone.
-    pub overload_drops: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

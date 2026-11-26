@@ -235,7 +235,7 @@ the emulation is added on top of the real network to a real server.
 | `--link-rate 100M` | `rate 100mbit` | Bottleneck rate in bits/s |
 | `--queue-limit 1000` | `limit 1000` | Packets that may wait for the bottleneck before tail drop |
 | `--downlink-only` | netem on one host | Impair only server → client (default: both directions) |
-| `--client-cost 3.5us` | (none) | Extra work (busy waiting) per symbol the client stores: a slower client, so that a sender can overload it. Testing aid |
+| `--client-cost 3.5us` | (none) | Extra work (busy waiting) per symbol the client stores: a slower client, so that a sender can overload it. Testing aid; works without emulation too (does not turn it on) |
 
 Per direction the model is: loss on entry → bottleneck FIFO (serialization at `--link-rate`,
 tail drop beyond `--queue-limit`) → delay + jitter. Unlike netem, `--queue-limit` counts only
@@ -261,16 +261,14 @@ delivery thread slowed by concurrent encoding and decoding (waiting for a CPU, o
 pushed out of the cache by large blocks): compare `--coding-threads` and `--block-symbols`
 settings.
 
-A client that falls behind (with or without emulation) protects itself before its buffer
-overflows, without asking the server for anything: it starts no new blocks and discards
-datagrams that waited too long (details in design.md, "Overload protection"). Reports then
-show `client overloaded: N packets discarded unprocessed`, and the server's debug statistics
-`client_overload_drops`. To try it where the client is faster than the sender (Windows, or
-Linux with the default block size), slow the client down; a fixed rate ignores the client:
+A client that falls behind lets its receive buffer drop the excess; the server's rate control
+sees that as loss and slows down (design.md, "Overload"). To try it where the client is
+faster than the sender (Windows, or Linux with the default block size), slow the client down
+with `--client-cost`; a fixed rate ignores the client, an adaptive one adjusts:
 
 ```
-transport bench --size 256M --repeat 3 --delay 25ms --client-cost 3.5us \
-    --fixed-rate --max-rate 4G
+transport bench --size 256M --repeat 3 --delay 25ms --client-cost 2us --fixed-rate --max-rate 6G
+transport bench --size 256M --repeat 3 --client-cost 2us --fixed-rate --max-rate 6G   # no emulation
 ```
 
 **Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in
@@ -319,10 +317,9 @@ The first transfer of a session includes the rate controller's startup; with `--
 transfers start at the learned rate and are usually faster.
 
 Library: set `ClientConfig::impairment = Some(Impairment::symmetric(LinkProfile { .. }))` (or
-`Impairment { downlink, uplink, ..Default::default() }` for asymmetric paths, `client_cost`
-for a slower client); `Client::emulation_stats()` returns the per-direction counters,
-`Client::rtt()` the measured RTT and `Client::overload_drops()` the packets an overloaded
-client discarded.
+`Impairment { downlink, uplink }` for asymmetric paths; `ClientConfig::client_cost` for a
+slower client); `Client::emulation_stats()` returns the per-direction counters and
+`Client::rtt()` the measured RTT.
 
 ## Library
 

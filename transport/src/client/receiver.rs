@@ -21,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::client::sink::BlockSink;
 use crate::crypto::{Direction, ESI_SPACE, KeyRing, SessionSecrets};
 use crate::layout::BlockLayout;
-use crate::netem::{DelayLine, Link, ReceiveBuffer};
+use crate::netem::{DelayLine, Link};
 use crate::object::RandomObject;
 use crate::replay::ReplayWindow;
 use crate::udp::{DataSocket, RecvBuffers, is_transient_recv_error};
@@ -38,102 +38,10 @@ const EARLY_PACKET_LIFETIME: Duration = Duration::from_secs(5);
 /// Transfers remembered as finished, so their late packets are dropped instead of buffered.
 const FINISHED_TRANSFERS: usize = 64;
 
-/// Overload protection. A client whose receive buffer overflows loses symbols of most blocks in
-/// flight, and each such block then needs a full RaptorQ decode instead of none (all source
-/// symbols arrived). So the client chooses what to drop before the buffer does, on its own: a
-/// sender learns of it only a round trip later (or never, if it ignores the client), and many
-/// packets arrive meanwhile. It reports the drops (`SessionStats::overload_drops`) but asks
-/// nothing of the sender.
-///
-/// The thresholds are shares of the receive buffer's capacity in time (its size over the
-/// processing speed: how long the newest datagram of a full buffer would wait). Above half of
-/// it the client starts no new blocks: their symbols are discarded after decryption, and blocks
-/// in progress keep all theirs. Fixed thresholds (refusal at 5 ms, stale at 10 ms) fired on
-/// stalls the buffer absorbs (an 8 MiB buffer holds 33 ms at 2 Gbit/s): with 2% loss and
-/// 100 ms RTT the client discarded 2.8% of the packets at 2 Gbit/s, against 1.1% buffer drops
-/// without any protection.
-///
-/// Against a sender that ignores the client, nearly every block still loses symbols (to the
-/// refusal itself when a refused block restarts, or to the stale bound) and needs a full
-/// decode; keeping blocks whole would need admission by rate (start about capacity/arrivals
-/// of the new blocks and never pause a started one). Pausing the newest block in progress was
-/// tried: the stale discards nearly vanished, but whole blocks did not get more common and
-/// goodput did not improve.
-const REFUSE_FILL: f64 = 0.5;
-/// Above this share of the buffer's capacity datagrams are discarded unprocessed, before
-/// decryption: the buffer is about to overflow, and discarding is cheap enough to catch up.
-const STALE_FILL: f64 = 0.9;
 /// Symbols kept, beyond the K that started a decoding attempt, for a block whose attempt
 /// includes repair symbols (it can fail; the next attempt uses them). A block with all its
 /// source symbols decodes without failing and keeps none.
 const MAX_PENDING_SYMBOLS: usize = 8;
-
-/// The client's processing speed, from which the overload thresholds follow: bytes of stored
-/// symbols per second of busy time on its receive (or emulated delivery) thread, over
-/// `SPEED_WINDOW`. It is measured all the time, since load and CPU speed change, and without
-/// overloading the client: a thread busy 80% of the time at 4 Gbit/s can take about 5.
-///
-/// Only stored symbols count: datagrams that cost little (late ones of finished transfers,
-/// surplus symbols, discarded ones) made the speed look up to twice as high at transfer
-/// boundaries, and the thresholds correspondingly too low. They still count as busy time, which
-/// can only make the thresholds later. A stall (the thread descheduled, a lock held by a coding
-/// thread) counts as busy time too, but only for its share of the window.
-struct SpeedMeter {
-    last_processed: u64,
-    last_busy_ns: u64,
-    /// (time, processed bytes, busy nanoseconds) per update of the last `SPEED_WINDOW`.
-    samples: VecDeque<(Instant, u64, u64)>,
-    /// Bytes per busy second; 0 until measured.
-    speed: f64,
-}
-
-/// Window of the speed measurement: long enough that a few milliseconds of stall do not
-/// halve it, short enough that a client that got slower is followed within a few reports.
-const SPEED_WINDOW: Duration = Duration::from_millis(50);
-/// The speed is updated only from at least this much busy time in the window (an idle client
-/// keeps its last measurement).
-const SPEED_MIN_BUSY: Duration = Duration::from_micros(500);
-/// Bound of `samples` (updates come with every `Stats` message, every 10 ms by default).
-const SPEED_SAMPLES: usize = 64;
-
-impl SpeedMeter {
-    fn new() -> SpeedMeter {
-        SpeedMeter {
-            last_processed: 0,
-            last_busy_ns: 0,
-            samples: VecDeque::with_capacity(SPEED_SAMPLES),
-            speed: 0.0,
-        }
-    }
-
-    /// Updates the speed from the bytes processed and the busy time so far; returns it in
-    /// bytes per second (0: not measured yet).
-    fn update(&mut self, now: Instant, processed_bytes: u64, busy_ns: u64) -> f64 {
-        let bytes = processed_bytes.saturating_sub(self.last_processed);
-        let busy = busy_ns.saturating_sub(self.last_busy_ns);
-        self.last_processed = processed_bytes;
-        self.last_busy_ns = busy_ns;
-        while self
-            .samples
-            .front()
-            .is_some_and(|&(at, _, _)| now.duration_since(at) > SPEED_WINDOW)
-            || self.samples.len() >= SPEED_SAMPLES
-        {
-            self.samples.pop_front();
-        }
-        self.samples.push_back((now, bytes, busy));
-        let (bytes, busy) = self
-            .samples
-            .iter()
-            .fold((0u64, 0u64), |(b, t), &(_, bytes, busy)| {
-                (b + bytes, t + busy)
-            });
-        if bytes > 0 && busy >= SPEED_MIN_BUSY.as_nanos() as u64 {
-            self.speed = bytes as f64 * 1e9 / busy as f64;
-        }
-        self.speed
-    }
-}
 
 struct EarlyPacket {
     received: Instant,
@@ -183,37 +91,7 @@ pub struct RxShared {
     bind_acks: UnboundedSender<[u8; CHALLENGE_LEN]>,
     /// Memory budget of the blocks being received, shared by all transfers of the client.
     budget: Arc<ActiveBudget>,
-    /// Data packets discarded unprocessed because the client was overloaded (stale, or
-    /// symbols of new blocks it did not start).
-    overload_drops: AtomicU64,
-    /// Bytes of the datagrams whose symbol was stored, for the speed meter.
-    processed_bytes: AtomicU64,
-    /// Nanoseconds the receive (or emulated delivery) thread was busy, for the speed meter.
-    busy_ns: Arc<AtomicU64>,
-    /// Size of the receive buffer in front of that thread (socket, or emulated).
-    buffer_bytes: AtomicU64,
-    /// Backlogs (µs) above which new blocks are refused and datagrams discarded as stale, from
-    /// the buffer's capacity at the measured speed (`u64::MAX` until measured).
-    refuse_backlog_us: AtomicU64,
-    stale_backlog_us: AtomicU64,
-    /// Largest backlog (µs) a datagram waited since the last load log.
-    max_backlog_us: AtomicU64,
-    load: Mutex<RxLoad>,
 }
-
-/// The speed meter, and the state of the periodic load log (`transport::client` at debug).
-struct RxLoad {
-    meter: SpeedMeter,
-    log_at: Instant,
-    log_busy_ns: u64,
-    log_processed: u64,
-    log_drops: u64,
-}
-
-/// The client's receive load is logged this often (debug level).
-const LOAD_LOG_INTERVAL: Duration = Duration::from_millis(200);
-/// Backlogs below this are not tracked for the load log (saves an atomic per datagram).
-const BACKLOG_LOG_MIN: Duration = Duration::from_micros(200);
 
 impl RxShared {
     pub fn new(
@@ -237,79 +115,7 @@ impl RxShared {
             early: Mutex::new(EarlyBuffer::default()),
             bind_acks,
             budget: Arc::new(ActiveBudget::new(max_active_bytes)),
-            overload_drops: AtomicU64::new(0),
-            processed_bytes: AtomicU64::new(0),
-            busy_ns: Arc::new(AtomicU64::new(0)),
-            buffer_bytes: AtomicU64::new(0),
-            refuse_backlog_us: AtomicU64::new(u64::MAX),
-            stale_backlog_us: AtomicU64::new(u64::MAX),
-            max_backlog_us: AtomicU64::new(0),
-            load: Mutex::new(RxLoad {
-                meter: SpeedMeter::new(),
-                log_at: Instant::now(),
-                log_busy_ns: 0,
-                log_processed: 0,
-                log_drops: 0,
-            }),
         }
-    }
-
-    /// Measures the processing speed, derives the overload thresholds from it, and logs the
-    /// load now and then.
-    fn update_load(&self, now: Instant) {
-        let processed = self.processed_bytes.load(Ordering::Relaxed);
-        let busy = self.busy_ns.load(Ordering::Relaxed);
-        let mut load = self.load.lock().unwrap();
-        let speed = load.meter.update(now, processed, busy);
-        let buffer = self.buffer_bytes.load(Ordering::Relaxed);
-        if speed > 0.0 && buffer > 0 {
-            let capacity_us = buffer as f64 / speed * 1e6;
-            self.refuse_backlog_us
-                .store((REFUSE_FILL * capacity_us) as u64, Ordering::Relaxed);
-            self.stale_backlog_us
-                .store((STALE_FILL * capacity_us) as u64, Ordering::Relaxed);
-        }
-        let elapsed = now.saturating_duration_since(load.log_at);
-        if elapsed >= LOAD_LOG_INTERVAL {
-            let drops = self.overload_drops();
-            let busy_share =
-                busy.saturating_sub(load.log_busy_ns) as f64 / elapsed.as_nanos() as f64;
-            if busy_share > 0.0 {
-                let ms = |us: u64| {
-                    if us == u64::MAX {
-                        -1.0
-                    } else {
-                        us as f64 / 1e3
-                    }
-                };
-                tracing::debug!(
-                    busy_pct = format_args!("{:.0}", busy_share * 100.0),
-                    processed_mbps = (processed.saturating_sub(load.log_processed) as f64 * 8.0
-                        / elapsed.as_secs_f64()
-                        / 1e6) as u64,
-                    speed_mbps = (speed * 8.0 / 1e6) as u64,
-                    max_backlog_ms = format_args!(
-                        "{:.1}",
-                        self.max_backlog_us.swap(0, Ordering::Relaxed) as f64 / 1e3
-                    ),
-                    refuse_ms =
-                        format_args!("{:.1}", ms(self.refuse_backlog_us.load(Ordering::Relaxed))),
-                    stale_ms =
-                        format_args!("{:.1}", ms(self.stale_backlog_us.load(Ordering::Relaxed))),
-                    overload_drops = drops.saturating_sub(load.log_drops),
-                    "client receive load"
-                );
-            }
-            load.log_at = now;
-            load.log_busy_ns = busy;
-            load.log_processed = processed;
-            load.log_drops = drops;
-        }
-    }
-
-    /// Data packets discarded unprocessed because the client was overloaded, so far.
-    pub fn overload_drops(&self) -> u64 {
-        self.overload_drops.load(Ordering::Relaxed)
     }
 
     /// The memory budget for `TransferRx::new`.
@@ -335,7 +141,6 @@ impl RxShared {
         self.reorder_recent
             .store(recent - recent / 50, Ordering::Relaxed);
         let (settled_pn, settled_packets) = *self.settled.lock().unwrap();
-        self.update_load(Instant::now());
         SessionStats {
             settled_pn,
             settled_packets,
@@ -344,7 +149,6 @@ impl RxShared {
             bytes: self.bytes.load(Ordering::Relaxed),
             timestamp_us: self.start.elapsed().as_micros() as u64,
             reorder_distance: self.reorder_distance.swap(0, Ordering::Relaxed),
-            overload_drops: self.overload_drops(),
         }
     }
 
@@ -375,12 +179,7 @@ impl RxShared {
             );
         }
         for packet in early_packets {
-            transfer.on_symbol(
-                packet.prefix.block_id,
-                packet.prefix.esi,
-                &packet.symbol,
-                Load::Normal,
-            );
+            transfer.on_symbol(packet.prefix.block_id, packet.prefix.esi, &packet.symbol);
         }
     }
 
@@ -409,7 +208,7 @@ impl RxShared {
             .cloned();
         if let Some(transfer) = registered {
             drop(early);
-            transfer.on_symbol(prefix.block_id, prefix.esi, symbol, Load::Normal);
+            transfer.on_symbol(prefix.block_id, prefix.esi, symbol);
             return;
         }
         // A late packet of a finished transfer: nobody will claim it.
@@ -450,9 +249,7 @@ struct RxLoop {
     settled_pn: u64,
     since_settle: u32,
     last_settle: Instant,
-    /// How long the datagram being handled waited in the receive buffer (set by the caller).
-    backlog: Duration,
-    /// Extra work per stored symbol (`Impairment::client_cost`, testing aid).
+    /// Extra work per stored symbol (`ClientConfig::client_cost`, testing aid).
     client_cost: Duration,
 }
 
@@ -466,28 +263,6 @@ impl RxLoop {
             return;
         }
         let datagram_len = datagram.len() as u64;
-        let backlog_us = self.backlog.as_micros() as u64;
-        if self.backlog > BACKLOG_LOG_MIN {
-            shared
-                .max_backlog_us
-                .fetch_max(backlog_us, Ordering::Relaxed);
-        }
-        if backlog_us > shared.stale_backlog_us.load(Ordering::Relaxed)
-            && header.packet_type == PacketType::Data
-        {
-            // Discarded unprocessed (and unauthenticated, so the replay window and
-            // `highest_pn` stay untouched). It arrived: counted as received, so the sender's
-            // loss measurement sees the path alone, and as an overload drop.
-            shared.overload_drops.fetch_add(1, Ordering::Relaxed);
-            shared.packets.fetch_add(1, Ordering::Relaxed);
-            shared.bytes.fetch_add(datagram_len, Ordering::Relaxed);
-            return;
-        }
-        let load = if backlog_us > shared.refuse_backlog_us.load(Ordering::Relaxed) {
-            Load::Refuse
-        } else {
-            Load::Normal
-        };
         let Some(plaintext) = open_packet(&mut self.keys, &header, datagram) else {
             return;
         };
@@ -523,7 +298,7 @@ impl RxLoop {
                     }
                     match self.cache.get(&prefix.transfer_id) {
                         Some(transfer) => {
-                            fate = transfer.on_symbol(prefix.block_id, prefix.esi, symbol, load);
+                            fate = transfer.on_symbol(prefix.block_id, prefix.esi, symbol);
                         }
                         None => shared.push_early(prefix, symbol),
                     }
@@ -538,22 +313,11 @@ impl RxLoop {
             }
             PacketType::Bind => {}
         }
-        match fate {
-            SymbolFate::Refused => {
-                shared.overload_drops.fetch_add(1, Ordering::Relaxed);
+        if fate == SymbolFate::Stored && !self.client_cost.is_zero() {
+            let until = Instant::now() + self.client_cost;
+            while Instant::now() < until {
+                std::hint::spin_loop();
             }
-            SymbolFate::Stored => {
-                if !self.client_cost.is_zero() {
-                    let until = Instant::now() + self.client_cost;
-                    while Instant::now() < until {
-                        std::hint::spin_loop();
-                    }
-                }
-                shared
-                    .processed_bytes
-                    .fetch_add(datagram_len, Ordering::Relaxed);
-            }
-            SymbolFate::Unused => {}
         }
         // Statistics are updated after delivery, so a feedback snapshot taken after reading
         // `highest_pn` reflects every packet up to it.
@@ -607,8 +371,8 @@ const SETTLE_MIN_LAG: u64 = 64;
 
 /// Starts the receive thread; it stops when `shutdown` is notified. With a `downlink`, every
 /// received datagram passes through that emulated link before it is processed, behind an
-/// emulated receive buffer of `receive_buffer` bytes (the socket buffer size), and costs the
-/// delivery thread `client_cost` of extra work (`Impairment::client_cost`).
+/// emulated receive buffer of `receive_buffer` bytes (the socket buffer size). Every stored
+/// symbol costs the processing thread `client_cost` of extra work (`ClientConfig::client_cost`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_rx_thread(
     runtime: tokio::runtime::Runtime,
@@ -635,26 +399,13 @@ pub fn spawn_rx_thread(
                     settled_pn: 0,
                     since_settle: 0,
                     last_settle: Instant::now(),
-                    backlog: Duration::ZERO,
                     client_cost,
                 };
-                state
-                    .shared
-                    .buffer_bytes
-                    .store(receive_buffer as u64, Ordering::Relaxed);
                 match downlink {
                     None => {
-                        let busy_ns = state.shared.busy_ns.clone();
-                        receive_loop(
-                            &socket,
-                            &mut buffers,
-                            &shutdown,
-                            Some(&busy_ns),
-                            |datagram, backlog| {
-                                state.backlog = backlog;
-                                state.handle(datagram)
-                            },
-                        )
+                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
+                            state.handle(datagram)
+                        })
                         .await
                     }
                     Some(link) => {
@@ -668,7 +419,7 @@ pub fn spawn_rx_thread(
                             tracing::error!("cannot start the emulated delivery thread");
                             return;
                         };
-                        receive_loop(&socket, &mut buffers, &shutdown, None, |datagram, _| {
+                        receive_loop(&socket, &mut buffers, &shutdown, |datagram| {
                             line.push(datagram.len(), datagram.to_vec());
                         })
                         .await
@@ -707,19 +458,10 @@ fn spawn_delivery_thread(
                 }
             };
             runtime.block_on(async move {
-                let buffer = ReceiveBuffer {
-                    bytes: receive_buffer,
-                    busy_ns: state.shared.busy_ns.clone(),
-                };
                 let (line, task) = DelayLine::spawn_with_task(
                     link,
-                    Some(buffer),
-                    move |mut datagram: Vec<u8>, waited: Duration| {
-                        // The delay line knows how long the datagram waited in the emulated
-                        // receive buffer, as kernel receive timestamps would tell.
-                        state.backlog = waited;
-                        state.handle(&mut datagram)
-                    },
+                    Some(receive_buffer),
+                    move |mut datagram: Vec<u8>, _| state.handle(&mut datagram),
                 );
                 if line_tx.send(line).is_ok() {
                     let _ = task.await;
@@ -730,69 +472,17 @@ fn spawn_delivery_thread(
     line_rx.recv().ok()
 }
 
-/// A receive call that yields its first datagram this soon found data already waiting.
-const WAITING_DATA: Duration = Duration::from_micros(50);
-
-/// Reads the socket and calls `handle(datagram, backlog)`. With `busy_ns` (the thread
-/// processes what it reads), the time it is busy (not waiting for data) is added there, and
-/// `backlog` is how long the newest datagram of each receive batch waited in the socket buffer
-/// (so the batch's others waited at least that long), from the kernel's receive timestamp;
-/// zero otherwise. Without timestamps (other than Linux) it is the time since the thread last
-/// had to wait for data, an upper bound: a client that keeps up under high load can go
-/// milliseconds without finding its socket empty while each datagram waits far less (on
-/// Windows, sender-limited at ~2.6 Gbit/s, it refused 82 symbols in 6 transfers of 256 MiB
-/// for that while refusing at 2 ms).
 async fn receive_loop(
     socket: &DataSocket,
     buffers: &mut RecvBuffers,
     shutdown: &Notify,
-    busy_ns: Option<&AtomicU64>,
-    mut handle: impl FnMut(&mut [u8], Duration),
+    mut handle: impl FnMut(&mut [u8]),
 ) {
-    let measure = busy_ns.is_some();
-    let mut behind_since: Option<Instant> = None;
     loop {
-        let started = Instant::now();
-        let mut first: Option<(Instant, Duration)> = None;
         let result = tokio::select! {
-            result = buffers.recv_with(socket, |_, datagram| {
-                let (_, backlog) = *first.get_or_insert_with(|| {
-                    let now = Instant::now();
-                    let backlog = if measure {
-                        socket.last_receive_delay().unwrap_or_else(|| {
-                            match behind_since {
-                                // A batch that had to wait for its first datagram waited for
-                                // nothing (the wait itself is idle time, not backlog).
-                                Some(since) if now.duration_since(started) < WAITING_DATA => {
-                                    now.duration_since(since)
-                                }
-                                _ => Duration::ZERO,
-                            }
-                        })
-                    } else {
-                        Duration::ZERO
-                    };
-                    (now, backlog)
-                });
-                handle(datagram, backlog)
-            }) => result,
+            result = buffers.recv_with(socket, |_, datagram| handle(datagram)) => result,
             _ = shutdown.notified() => break,
         };
-        if let (Some(busy_ns), Some((first, _))) = (busy_ns, first) {
-            // Busy from the first datagram on, or from the start if data was already waiting.
-            let from = if first.duration_since(started) < WAITING_DATA {
-                started
-            } else {
-                first
-            };
-            busy_ns.fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        match first {
-            Some((first, _)) if first.duration_since(started) < WAITING_DATA => {
-                behind_since.get_or_insert(started);
-            }
-            _ => behind_since = None,
-        }
         if let Err(error) = result
             && !is_transient_recv_error(&error)
         {
@@ -841,15 +531,6 @@ impl ActiveBudget {
     }
 }
 
-/// Whether the client keeps up (from the backlog of the symbol's datagram).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Load {
-    /// Keeping up.
-    Normal,
-    /// Behind (`REFUSE_FILL`): no new blocks start.
-    Refuse,
-}
-
 /// What became of a received symbol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolFate {
@@ -858,15 +539,10 @@ pub enum SymbolFate {
     /// Not stored: its block needs no more (decoded, or decoding with enough symbols), or it
     /// was invalid, or over the memory budget.
     Unused,
-    /// Its block was not started because the client was overloaded.
-    Refused,
 }
 
 enum BlockSlot {
     Idle,
-    /// Not started because the client was overloaded; started by a later symbol that arrives
-    /// while it is not.
-    Refused,
     Collecting(Box<SourceBlockDecoder>),
     /// The decoder is on a worker thread; symbols arriving meanwhile are queued, unless
     /// `all_source` (the attempt has every source symbol and cannot fail), and at most
@@ -894,8 +570,6 @@ struct RxState {
     /// Source symbols (ESI below K) stored per block, to know whether a decoding attempt has
     /// all of them.
     sources: Vec<u32>,
-    /// Symbols of blocks not started because the client was overloaded.
-    refused: u64,
     /// Decoding attempts with every source symbol (no RaptorQ decoding needed).
     source_only: u64,
     /// Symbols received per block when its decoding succeeded.
@@ -978,8 +652,6 @@ pub struct RxCounters {
     pub decode_failures: u64,
     /// Symbols dropped because the client's memory budget for blocks in progress was full.
     pub over_budget: u64,
-    /// Symbols of blocks not started because the client was overloaded.
-    pub refused: u64,
     /// Blocks decoded from their source symbols alone (no RaptorQ decoding: none was lost).
     pub source_only: u64,
 }
@@ -1027,7 +699,6 @@ impl TransferRx {
                 done: num_blocks == 0,
                 received: vec![0; num_blocks as usize],
                 sources: vec![0; num_blocks as usize],
-                refused: 0,
                 source_only: 0,
                 received_at_decode: vec![0; num_blocks as usize],
                 active_bytes: 0,
@@ -1043,15 +714,8 @@ impl TransferRx {
         }
     }
 
-    /// Adds a received symbol. When the client is behind (`load`), a block not started yet is
-    /// not started: its symbols are dropped, so the blocks in progress keep theirs.
-    pub fn on_symbol(
-        self: &Arc<Self>,
-        block: u32,
-        esi: u32,
-        symbol: &[u8],
-        load: Load,
-    ) -> SymbolFate {
+    /// Adds a received symbol.
+    pub fn on_symbol(self: &Arc<Self>, block: u32, esi: u32, symbol: &[u8]) -> SymbolFate {
         if block >= self.layout.num_blocks
             || esi >= ESI_SPACE
             || symbol.len() != usize::from(self.layout.symbol_size)
@@ -1084,12 +748,7 @@ impl TransferRx {
                 pending.push(packet());
                 return SymbolFate::Stored;
             }
-            BlockSlot::Idle | BlockSlot::Refused if load >= Load::Refuse => {
-                *slot = BlockSlot::Refused;
-                state.refused += 1;
-                return SymbolFate::Refused;
-            }
-            BlockSlot::Idle | BlockSlot::Refused => {
+            BlockSlot::Idle => {
                 let block_len = self.layout.padded_block_len(block) as u64;
                 // Dropped like a lost packet: the sender tops the block up later.
                 if !self.budget.try_acquire(block_len) {
@@ -1292,7 +951,7 @@ impl TransferRx {
                         received: received + pending.len() as u32,
                         need: 0,
                     }),
-                    BlockSlot::Idle | BlockSlot::Refused | BlockSlot::Done => None,
+                    BlockSlot::Idle | BlockSlot::Done => None,
                 }
             })
             .collect();
@@ -1333,7 +992,6 @@ impl TransferRx {
             decode_attempts: state.decode_attempts,
             decode_failures: state.decode_failures,
             over_budget: state.over_budget,
-            refused: state.refused,
             source_only: state.source_only,
         }
     }
@@ -1385,7 +1043,7 @@ mod tests {
                 .chain(k + 10..k + 10 + k / 3 + 3);
             for esi in esis {
                 encoder.encode_symbol_into(esi, &mut symbol);
-                transfer.on_symbol(block, esi, &symbol, Load::Normal);
+                transfer.on_symbol(block, esi, &symbol);
             }
         }
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1526,16 +1184,16 @@ mod tests {
         // Block 0 holds the budget; a symbol of block 1 is dropped.
         let encoder0 = encode(0);
         encoder0.encode_symbol_into(0, &mut symbol);
-        transfer.on_symbol(0, 0, &symbol, Load::Normal);
+        transfer.on_symbol(0, 0, &symbol);
         assert_eq!(budget.used(), block_len);
         encode(1).encode_symbol_into(0, &mut symbol);
-        transfer.on_symbol(1, 0, &symbol, Load::Normal);
+        transfer.on_symbol(1, 0, &symbol);
         assert_eq!(transfer.counters().over_budget, 1);
         assert!(transfer.feedback(0).progress.iter().all(|p| p.block == 0));
         // Block 0 completes and returns its budget; block 1 is accepted then.
         for esi in 1..layout.block_symbols(0) {
             encoder0.encode_symbol_into(esi, &mut symbol);
-            transfer.on_symbol(0, esi, &symbol, Load::Normal);
+            transfer.on_symbol(0, esi, &symbol);
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while transfer.feedback(0).completed_prefix < 1 {
@@ -1543,126 +1201,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(budget.used(), 0);
-        transfer.on_symbol(1, 0, &symbol, Load::Normal);
+        transfer.on_symbol(1, 0, &symbol);
         assert_eq!(budget.used(), layout.padded_block_len(1) as u64);
         // A transfer dropped with blocks in progress returns their budget.
         drop(transfer);
         assert_eq!(budget.used(), 0);
-    }
-
-    /// A receive loop of session 1 and the server's key ring for its data packets.
-    fn session_loop(shared: Arc<RxShared>) -> (RxLoop, KeyRing) {
-        let secrets = Arc::new(crate::crypto::SessionSecrets::new(
-            &[5u8; 32],
-            crate::crypto::AeadAlgorithm::Aes128Gcm,
-        ));
-        let rx = RxLoop {
-            shared,
-            keys: KeyRing::new(secrets.clone(), Direction::ServerToClient),
-            replay: ReplayWindow::new(),
-            cache: HashMap::new(),
-            cache_generation: u64::MAX,
-            settled_pn: 0,
-            since_settle: 0,
-            last_settle: Instant::now(),
-            backlog: Duration::ZERO,
-            client_cost: Duration::ZERO,
-        };
-        (rx, KeyRing::new(secrets, Direction::ServerToClient))
-    }
-
-    fn sealed(keys: &mut KeyRing, pn: u64, block: u32, esi: u32, symbol: &[u8]) -> Vec<u8> {
-        use crate::crypto::TAG_LEN;
-        use crate::wire::packet::{HEADER_LEN, data_packet_len, seal_packet};
-        let mut packet = vec![0u8; data_packet_len(symbol.len() as u16)];
-        DataPrefix {
-            transfer_id: 1,
-            block_id: block,
-            esi,
-        }
-        .encode(&mut packet[HEADER_LEN..]);
-        let end = packet.len() - TAG_LEN;
-        packet[HEADER_LEN + DATA_PREFIX_LEN..end].copy_from_slice(symbol);
-        let header = Header {
-            packet_type: PacketType::Data,
-            session_id: 1,
-            packet_number: pn,
-        };
-        seal_packet(keys, &header, &mut packet);
-        packet
-    }
-
-    #[test]
-    fn overloaded_client_refuses_new_blocks_and_discards_stale_packets() {
-        let (layout, data) = two_blocks();
-        let (bind_acks, _bind_rx) = tokio::sync::mpsc::unbounded_channel();
-        let shared = Arc::new(RxShared::new(1, bind_acks, 16, DEFAULT_MAX_ACTIVE_BYTES));
-        let transfer = Arc::new(TransferRx::new(
-            1,
-            layout,
-            Arc::new(MemorySink::new(data.len() as u64).unwrap()),
-            None,
-            false,
-            shared.budget(),
-        ));
-        shared.register(transfer.clone());
-        let (mut rx, mut server) = session_loop(shared.clone());
-        let encoders: Vec<_> = (0..2)
-            .map(|block| {
-                let mut padded = vec![0u8; layout.padded_block_len(block)];
-                let bytes = block_data(&layout, &data, block);
-                padded[..bytes.len()].copy_from_slice(&bytes);
-                SourceBlockEncoder::new(0, &layout.block_oti(), &padded)
-            })
-            .collect();
-        let pn = std::cell::Cell::new(0);
-        let mut deliver = |rx: &mut RxLoop, block: u32, esi: u32, backlog: Duration| {
-            let mut symbol = vec![0u8; 64];
-            encoders[block as usize].encode_symbol_into(esi, &mut symbol);
-            pn.set(pn.get() + 1);
-            let mut packet = sealed(&mut server, pn.get(), block, esi, &symbol);
-            rx.backlog = backlog;
-            rx.handle(&mut packet);
-            packet
-        };
-        // Before its speed is measured, the client discards nothing (the buffer bounds the
-        // backlog): block 0 starts.
-        deliver(&mut rx, 0, 0, Duration::from_secs(1));
-        assert_eq!(shared.overload_drops(), 0);
-        // Thresholds as `update_load` derives them (a 10 ms buffer).
-        shared.refuse_backlog_us.store(5_000, Ordering::Relaxed);
-        shared.stale_backlog_us.store(9_000, Ordering::Relaxed);
-        // Behind (but not stale): block 0 still takes its symbols, block 1 is not started.
-        let behind = Duration::from_millis(6);
-        deliver(&mut rx, 0, 1, behind);
-        deliver(&mut rx, 1, 0, behind);
-        assert_eq!(transfer.counters().refused, 1);
-        assert_eq!(shared.overload_drops(), 1);
-        assert!(transfer.feedback(0).progress.iter().all(|p| p.block == 0));
-        // Stale: discarded before decryption, counted as arrived, and left out of the replay
-        // window and `highest_pn` (it is not authenticated).
-        let highest = shared.highest_pn();
-        let mut stale = deliver(&mut rx, 0, 2, Duration::from_millis(10));
-        assert_eq!(shared.overload_drops(), 2);
-        assert_eq!(shared.take_stats().packets, 4);
-        assert_eq!(shared.highest_pn(), highest);
-        // The same datagram is still accepted later (assumes the packet was not decrypted in
-        // place: it was not touched).
-        rx.backlog = Duration::ZERO;
-        rx.handle(&mut stale);
-        assert_eq!(shared.highest_pn(), pn.get());
-        // Block 0 completes from its source symbols; block 1 starts once the client keeps up.
-        for esi in 3..layout.block_symbols(0) {
-            deliver(&mut rx, 0, esi, Duration::ZERO);
-        }
-        deliver(&mut rx, 1, 1, Duration::ZERO);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while transfer.feedback(0).completed_prefix < 1 {
-            assert!(Instant::now() < deadline, "decoding timed out");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(transfer.feedback(0).progress.iter().any(|p| p.block == 1));
-        assert_eq!(transfer.counters().refused, 1);
     }
 
     #[test]
@@ -1695,7 +1238,7 @@ mod tests {
         let mut symbol = vec![0u8; 64];
         let mut send = |block: u32, esi: u32| {
             encode(block).encode_symbol_into(esi, &mut symbol);
-            transfer.on_symbol(block, esi, &symbol, Load::Normal)
+            transfer.on_symbol(block, esi, &symbol)
         };
         // Block 0: an attempt with all its source symbols cannot fail; nothing more is kept.
         let k0 = layout.block_symbols(0);
@@ -1726,78 +1269,5 @@ mod tests {
         }
         assert_eq!(transfer.outcome(), Some(Ok(())));
         assert_eq!(sink.take_data().unwrap(), data);
-    }
-
-    /// A speed meter fed 10 ms intervals: `step(bits/s processed, busy share)` returns the
-    /// speed in bits/s.
-    fn speed_steps() -> impl FnMut(&mut SpeedMeter, f64, f64) -> f64 {
-        let (mut at, mut processed, mut busy) = (Instant::now(), 0u64, 0u64);
-        move |meter, bps, share| {
-            at += Duration::from_millis(10);
-            processed += (bps / 8.0 * 0.01) as u64;
-            busy += (share * 10e6) as u64;
-            meter.update(at, processed, busy) * 8.0
-        }
-    }
-
-    #[test]
-    fn speed_meter_measures_capacity_without_overload_and_follows_changes() {
-        let mut meter = SpeedMeter::new();
-        let mut step = speed_steps();
-        let close = |speed: f64, expected: f64| (speed - expected).abs() < 0.01 * expected;
-        // Not measured yet.
-        assert_eq!(step(&mut meter, 0.0, 0.0), 0.0);
-        // 1 Gbit/s with the thread busy a quarter of the time: it can take 4.
-        let mut speed = 0.0;
-        for _ in 0..6 {
-            speed = step(&mut meter, 1e9, 0.25);
-        }
-        assert!(close(speed, 4e9), "{speed}");
-        // Slower (other load, or decoding going on): followed within one window.
-        for _ in 0..6 {
-            speed = step(&mut meter, 1e9, 0.5);
-        }
-        assert!(close(speed, 2e9), "{speed}");
-        // Faster again.
-        for _ in 0..6 {
-            speed = step(&mut meter, 2e9, 0.25);
-        }
-        assert!(close(speed, 8e9), "{speed}");
-        // Idle: the last measurement stays.
-        for _ in 0..10 {
-            speed = step(&mut meter, 0.0, 0.0);
-        }
-        assert!(close(speed, 8e9), "{speed}");
-    }
-
-    #[test]
-    fn speed_meter_is_not_halved_by_a_stall() {
-        let mut meter = SpeedMeter::new();
-        let mut step = speed_steps();
-        for _ in 0..6 {
-            step(&mut meter, 4e9, 1.0);
-        }
-        // Half an interval stalled: the speed dips by the stall's share of the window.
-        let speed = step(&mut meter, 2e9, 1.0);
-        assert!(speed > 0.9 * 4e9, "{speed}");
-        // An interval in which every datagram was discarded (busy, nothing processed).
-        let speed = step(&mut meter, 0.0, 1.0);
-        assert!(speed > 0.7 * 4e9, "{speed}");
-    }
-
-    #[test]
-    fn overload_thresholds_are_shares_of_the_buffer_at_the_measured_speed() {
-        let (bind_acks, _bind_rx) = tokio::sync::mpsc::unbounded_channel();
-        let shared = RxShared::new(1, bind_acks, 16, DEFAULT_MAX_ACTIVE_BYTES);
-        shared.buffer_bytes.store(10_000_000, Ordering::Relaxed);
-        // Not measured yet: no thresholds (the buffer itself bounds the backlog).
-        shared.update_load(Instant::now());
-        assert_eq!(shared.refuse_backlog_us.load(Ordering::Relaxed), u64::MAX);
-        // 10 MB stored in 10 ms of busy time: 1 GB/s, so the 10 MB buffer holds 10 ms.
-        shared.processed_bytes.store(10_000_000, Ordering::Relaxed);
-        shared.busy_ns.store(10_000_000, Ordering::Relaxed);
-        shared.update_load(Instant::now());
-        assert_eq!(shared.refuse_backlog_us.load(Ordering::Relaxed), 5_000);
-        assert_eq!(shared.stale_backlog_us.load(Ordering::Relaxed), 9_000);
     }
 }

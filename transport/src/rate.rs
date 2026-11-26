@@ -554,9 +554,9 @@ impl RateController {
     /// Not the best of several recent windows either, although the latest can catch a client
     /// at a slow moment: an overloaded client is slow because of the overload. Its drops turn
     /// blocks that need no decoding (all source symbols arrived) into full RaptorQ decodes, and
-    /// the sender adds repair symbols, so it collapses (Linux, fixed rate above the client:
-    /// 5.0–5.3 Gbit/s while nothing was dropped, 3.0–3.9 once drops began). Keeping the rate up
-    /// kept such a client overloaded.
+    /// the sender adds repair symbols, so it slows down further (Linux, fixed rate above the
+    /// client, 1024-symbol blocks: 5.0–5.3 Gbit/s while nothing was dropped, 3.0–3.9 once drops
+    /// began). Keeping the rate up kept such a client overloaded.
     fn reset_bandwidth(&mut self, now: Instant, delivered_bps: f64) {
         let current = self.max_bandwidth();
         self.bandwidth_samples.clear();
@@ -593,13 +593,6 @@ impl RateController {
     /// Smoothed packet loss probability, used to size per-block symbol budgets.
     pub fn loss_estimate(&self) -> f64 {
         self.loss_estimate.clamp(0.0, 1.0)
-    }
-
-    /// The receiver discarded packets because it was overloaded: it, not this sender's CPU, is
-    /// the limit, so the sender-limited rule (every phase at the probe gain, which the sender
-    /// would not reach) no longer holds.
-    pub fn on_receiver_overload(&mut self) {
-        self.sender_limited = false;
     }
 
     /// Limits the rate (e.g. to a receiver-requested maximum); `None` removes the extra cap.
@@ -1393,7 +1386,6 @@ mod tests {
             reorder_distance: 0,
             settled_pn: pn,
             settled_packets: packets,
-            ..SessionStats::default()
         }
     }
 
@@ -1822,7 +1814,6 @@ mod tests {
                     reorder_distance: 0,
                     settled_pn: reported_pn as u64,
                     settled_packets: reported_received as u64,
-                    ..SessionStats::default()
                 };
                 let now = start + step * (i as u32 + 1);
                 controller.on_stats(now, &stats, idle, path.rtt, sent_total as u64);
@@ -2634,7 +2625,6 @@ mod tests {
                 reorder_distance: 0,
                 settled_pn: if growing { i } else { 1 },
                 settled_packets: if growing { i } else { 1 },
-                ..SessionStats::default()
             };
             controller.on_stats(now, &stats, false, rtt, pn + 1);
             if i == 40_000 {

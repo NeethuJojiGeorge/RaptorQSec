@@ -335,9 +335,9 @@ struct NetemArgs {
     /// Impair only the server-to-client direction (by default both directions).
     #[arg(long)]
     downlink_only: bool,
-    /// Extra work per stored symbol on the client's delivery thread (e.g. 3.5us, busy
-    /// waiting): a slower client, so that the sender can overload it (testing aid; turns on
-    /// the emulated path).
+    /// Extra work per stored symbol on the thread that processes the client's data packets
+    /// (e.g. 3.5us, busy waiting): a slower client, so that the sender can overload it
+    /// (testing aid; with or without emulation).
     #[arg(long, default_value = "0us", value_parser = parse_duration)]
     client_cost: Duration,
 }
@@ -356,16 +356,14 @@ impl NetemArgs {
             queue_limit: self.queue_limit,
         };
         profile.validate()?;
-        if profile.is_transparent() && self.client_cost.is_zero() {
+        if profile.is_transparent() {
             return Ok(None);
         }
-        let mut impairment = if self.downlink_only {
+        Ok(Some(if self.downlink_only {
             Impairment::downlink(profile)
         } else {
             Impairment::symmetric(profile)
-        };
-        impairment.client_cost = self.client_cost;
-        Ok(Some(impairment))
+        }))
     }
 }
 
@@ -569,6 +567,7 @@ async fn run_get(args: GetArgs) -> Result<()> {
     config.early_packets = args.early_packets.max(1);
     config.stall_timeout = args.stall_timeout;
     config.impairment = impairment;
+    config.client_cost = args.netem.client_cost;
     let client = Client::connect(config).await?;
     println!(
         "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
@@ -623,6 +622,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     client_config.max_udp_payload = args.tuning.max_udp_payload;
     client_config.socket_buffer = args.tuning.socket_buffer;
     client_config.impairment = impairment.clone();
+    client_config.client_cost = args.netem.client_cost;
     let client = Client::connect(client_config).await?;
     println!(
         "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
@@ -642,17 +642,16 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
                 "emulated uplink   (client -> server): {}",
                 impairment.uplink
             );
-            if !impairment.client_cost.is_zero() {
-                println!(
-                    "emulated client: {} of extra work per received datagram",
-                    format_duration(impairment.client_cost)
-                );
-            }
         }
+    }
+    if !args.netem.client_cost.is_zero() {
+        println!(
+            "slowed client: {} of extra work per stored symbol",
+            format_duration(args.netem.client_cost)
+        );
     }
     println!("{} (shared by server and client)", coding_threads_line());
     let mut totals = EmulationTotals::default();
-    let mut overload_drops = 0;
     for run in 0..args.repeat {
         let object = ObjectId::Random {
             seed: args.seed + u64::from(run),
@@ -662,16 +661,6 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
             .fetch(&object, Output::Discard, &FetchOptions::default())
             .await?;
         print_report(&report);
-        let drops = client.overload_drops();
-        if drops > overload_drops {
-            println!(
-                "  client overloaded: {} packets discarded unprocessed ({} symbols of blocks \
-                 it did not start, the rest stale in its receive buffer)",
-                drops - overload_drops,
-                report.counters.refused
-            );
-        }
-        overload_drops = drops;
         print_emulation(&client, &mut totals);
     }
     client.close().await;

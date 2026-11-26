@@ -74,6 +74,10 @@ pub struct ClientConfig {
     /// client. Symbols of further blocks are dropped (the server tops them up later). The
     /// default is about four times what a server with the default window keeps in flight.
     pub max_active_bytes: u64,
+    /// Testing aid: extra work (busy waiting) per symbol the client stores, on the thread that
+    /// processes data packets, so that a sender can overload it where it is otherwise the
+    /// faster side. Works with and without `impairment`.
+    pub client_cost: Duration,
 }
 
 impl ClientConfig {
@@ -97,6 +101,7 @@ impl ClientConfig {
             early_packets: DEFAULT_EARLY_PACKETS,
             stall_timeout: Duration::from_secs(30),
             max_active_bytes: DEFAULT_MAX_ACTIVE_BYTES,
+            client_cost: Duration::ZERO,
         }
     }
 }
@@ -321,10 +326,7 @@ impl Client {
             // The emulated receive buffer stands in for the real one: as large as the OS
             // actually granted.
             socket.recv_buffer_size(),
-            config
-                .impairment
-                .as_ref()
-                .map_or(Duration::ZERO, |impairment| impairment.client_cost),
+            config.client_cost,
         )?;
         // Stops the receive thread if connecting fails below.
         let mut shutdown_guard = NotifyOnDrop(Some(rx_shutdown.clone()));
@@ -418,12 +420,6 @@ impl Client {
     /// Current round-trip time estimate of the control connection (includes emulated delay).
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
-    }
-
-    /// Data packets discarded unprocessed because the client was overloaded, so far (stale in
-    /// its receive buffer, or symbols of blocks it did not start).
-    pub fn overload_drops(&self) -> u64 {
-        self.rx.overload_drops()
     }
 
     /// Counters of the emulated (downlink, uplink) directions, if emulation is active.
