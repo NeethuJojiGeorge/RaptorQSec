@@ -321,6 +321,10 @@ impl Client {
             // The emulated receive buffer stands in for the real one: as large as the OS
             // actually granted.
             socket.recv_buffer_size(),
+            config
+                .impairment
+                .as_ref()
+                .map_or(Duration::ZERO, |impairment| impairment.client_cost),
         )?;
         // Stops the receive thread if connecting fails below.
         let mut shutdown_guard = NotifyOnDrop(Some(rx_shutdown.clone()));
@@ -414,6 +418,12 @@ impl Client {
     /// Current round-trip time estimate of the control connection (includes emulated delay).
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    /// Data packets discarded unprocessed because the client was overloaded, so far (stale in
+    /// its receive buffer, or symbols of blocks it did not start).
+    pub fn overload_drops(&self) -> u64 {
+        self.rx.overload_drops()
     }
 
     /// Counters of the emulated (downlink, uplink) directions, if emulation is active.

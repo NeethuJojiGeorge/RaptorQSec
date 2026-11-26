@@ -30,6 +30,9 @@ socket2 = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Media"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [features]
 # Benchmark-only switches that disable the packet AEAD and/or the ESI permutation
 # (`transport bench --insecure-no-aead --insecure-no-permutation`). Never enable in builds that

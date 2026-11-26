@@ -103,6 +103,35 @@ async fn random_object_without_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overloaded_client_completes_against_a_sender_that_ignores_it() {
+    // A client slowed to ~25,000 stored symbols per second (0.3 Gbit/s), a sender at a fixed
+    // 400 Mbit/s that ignores the client's limit and overload reports (as when they get lost):
+    // the client discards what it cannot take, starts no new blocks while behind, and the
+    // refused blocks are repaired by top-ups.
+    let server = start_server(ObjectStore::new(None).unwrap(), |config, _| {
+        config.sender.honor_receive_limit = false;
+    })
+    .await;
+    let mut config = client_config(&server);
+    let mut impairment = Impairment::downlink(LinkProfile::default());
+    impairment.client_cost = Duration::from_micros(40);
+    config.impairment = Some(impairment);
+    let client = Client::connect(config).await.unwrap();
+    let report = fetch(
+        &client,
+        &ObjectId::Random {
+            seed: 3,
+            size: 4 << 20,
+        },
+        Output::Discard,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::RandomStream);
+    assert!(client.overload_drops() > 0, "{:?}", report.counters);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_object_with_heavy_loss() {
     let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
     let mut config = client_config(&server);

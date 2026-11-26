@@ -178,9 +178,6 @@ const QUEUE_EMPTY: Duration = Duration::from_millis(2);
 /// A probe phase that sent less than this share of its pacing rate was limited by the sender's
 /// own speed (CPU), not by the pacer.
 const SENDER_LIMITED_PROBE: f64 = 0.9;
-/// Resets of the bandwidth estimate go no lower than the best of this many recent delivery
-/// windows (see `reset_bandwidth`).
-const DELIVERY_WINDOWS: usize = 3;
 /// A probe phase in which the sender ran out of data is repeated (if no probe was measured for
 /// a cycle), up to this many times in a row (a transfer's tail and the request for the next
 /// take one or two phases).
@@ -321,13 +318,6 @@ pub struct RateController {
     queued_pns: VecDeque<u64>,
     /// Receiver (timestamp_us, bytes) of the last round trip, for the recent delivery rate.
     delivery_history: VecDeque<(u64, u64)>,
-    /// Delivery rates of the last consecutive windows of max(RTT, `DELIVERY_WINDOW`) without
-    /// idle time (when each ended), the floor of resets.
-    delivery_windows: VecDeque<(Instant, f64)>,
-    /// Receiver (timestamp_us, bytes) where the current window began.
-    window_start: Option<(u64, u64)>,
-    /// The sender ran out of data in the current window.
-    window_idle: bool,
     /// Whether the last probe phase (or startup's last round, if it ended without overshoot)
     /// sent clearly less than its pacing rate: the sender's own speed is the limit, not the
     /// path.
@@ -400,9 +390,6 @@ impl RateController {
             queue_holdoff_pn: 0,
             queued_pns: VecDeque::new(),
             delivery_history: VecDeque::new(),
-            delivery_windows: VecDeque::new(),
-            window_start: None,
-            window_idle: false,
             sender_limited: false,
             phase_rate: (0.0, 0),
             packet_bytes: 0.0,
@@ -502,28 +489,9 @@ impl RateController {
     }
 
     /// Keeps receiver (time, bytes) snapshots of about the last round trip (at least
-    /// `DELIVERY_WINDOW`), and the delivery rates of the last consecutive windows of that
-    /// length without idle time.
-    fn record_delivery(&mut self, now: Instant, stats: &SessionStats, rtt: Duration, idle: bool) {
+    /// `DELIVERY_WINDOW`).
+    fn record_delivery(&mut self, stats: &SessionStats, rtt: Duration) {
         let window_us = rtt.max(DELIVERY_WINDOW).as_micros() as u64;
-        self.window_idle |= idle;
-        match self.window_start {
-            Some((start_us, start_bytes)) if stats.timestamp_us >= start_us + window_us => {
-                if !self.window_idle {
-                    let elapsed_us = stats.timestamp_us - start_us;
-                    let rate = stats.bytes.saturating_sub(start_bytes) as f64 * 8.0 * 1e6
-                        / elapsed_us as f64;
-                    push_bounded(&mut self.delivery_windows, (now, rate), DELIVERY_WINDOWS);
-                }
-                self.window_start = Some((stats.timestamp_us, stats.bytes));
-                self.window_idle = false;
-            }
-            Some((start_us, _)) if stats.timestamp_us < start_us => {
-                self.window_start = Some((stats.timestamp_us, stats.bytes));
-            }
-            Some(_) => {}
-            None => self.window_start = Some((stats.timestamp_us, stats.bytes)),
-        }
         if self
             .delivery_history
             .back()
@@ -578,37 +546,28 @@ impl RateController {
             .any(|&pn| (range.start_pn..range.end_pn).contains(&pn))
     }
 
-    /// What the path or receiver demonstrably took lately: the best of the latest delivery
-    /// window (`recent`, sliding) and the last `DELIVERY_WINDOWS` consecutive windows without
-    /// idle time (none older than `DELIVERY_WINDOWS` + 1 windows).
-    fn demonstrated_delivery(&self, now: Instant, recent: f64, rtt: Duration) -> f64 {
-        let age = rtt.max(DELIVERY_WINDOW) * (DELIVERY_WINDOWS as u32 + 1);
-        self.delivery_windows
-            .iter()
-            .filter(|&&(at, _)| now.duration_since(at) <= age)
-            .fold(recent, |best, &(_, rate)| best.max(rate))
-    }
-
-    /// Lowers the bandwidth estimate to what was demonstrably delivered: after a queue built
-    /// up, the maximum holds samples above the capacity (noise, catch-up bursts), while a busy
-    /// bottleneck delivers its capacity. Not to the latest window alone: that caught receivers
-    /// at a slow moment (Linux: resets to 2.0–2.7 Gbit/s, once for a whole session, with a
-    /// client taking 3–5), and for a fountain code sending a little above the capacity costs
-    /// only discarded packets, sending below it costs throughput. Not a ceiling either: a
-    /// spurious reset (jitter mistaken for a queue) costs only the samples, and probing
-    /// restores them.
-    fn reset_bandwidth(&mut self, now: Instant, recent_bps: f64, rtt: Duration) {
-        let delivered_bps = self.demonstrated_delivery(now, recent_bps, rtt);
+    /// Replaces the bandwidth estimate by the recent delivery rate: after a queue built up, the
+    /// maximum holds samples above the capacity (noise, catch-up bursts), while what got through
+    /// over the last round trip of a busy bottleneck is its capacity. Not a ceiling: a spurious
+    /// reset (jitter mistaken for a queue) costs only the samples, and probing restores them.
+    ///
+    /// Not the best of several recent windows either, although the latest can catch a client
+    /// at a slow moment: an overloaded client is slow because of the overload. Its drops turn
+    /// blocks that need no decoding (all source symbols arrived) into full RaptorQ decodes, and
+    /// the sender adds repair symbols, so it collapses (Linux, fixed rate above the client:
+    /// 5.0–5.3 Gbit/s while nothing was dropped, 3.0–3.9 once drops began). Keeping the rate up
+    /// kept such a client overloaded.
+    fn reset_bandwidth(&mut self, now: Instant, delivered_bps: f64) {
         let current = self.max_bandwidth();
         self.bandwidth_samples.clear();
         self.bandwidth_samples
             .push_back((now, delivered_bps.min(current).max(1.0)));
     }
 
-    /// Starts draining a standing queue: resets the bandwidth estimate to what was demonstrably
-    /// delivered and paces below it for as long as the queue takes to empty.
+    /// Starts draining a standing queue: resets the bandwidth estimate to the delivered rate and
+    /// paces below it for as long as the queue takes to empty.
     fn drain_queue(&mut self, now: Instant, delivered_bps: f64, rtt: Duration) {
-        self.reset_bandwidth(now, delivered_bps, rtt);
+        self.reset_bandwidth(now, delivered_bps);
         // The latest (short-filtered) queue, emptied at the drain gain's deficit.
         let queue = self.fast_queue_delay.max(self.queue_delay);
         let drain = Duration::from_secs_f64(queue.as_secs_f64() / (1.0 - QUEUE_DRAIN_GAIN));
@@ -636,6 +595,14 @@ impl RateController {
         self.loss_estimate.clamp(0.0, 1.0)
     }
 
+    /// The receiver discarded packets because it was overloaded: it, not this sender's CPU, is
+    /// the limit, so the sender-limited rule (every phase at the probe gain, which the sender
+    /// would not reach) no longer holds. The receiver's announced limit caps the rate
+    /// (`set_cap`).
+    pub fn on_receiver_overload(&mut self) {
+        self.sender_limited = false;
+    }
+
     /// Limits the rate (e.g. to a receiver-requested maximum); `None` removes the extra cap.
     pub fn set_cap(&mut self, cap_bps: Option<u64>) {
         let cap = cap_bps.unwrap_or(u64::MAX).min(self.config.max_bps);
@@ -656,7 +623,7 @@ impl RateController {
     ) {
         self.sample_queue(now, stats, rtt);
         self.record_settled(now, stats);
-        self.record_delivery(now, stats, rtt, app_limited);
+        self.record_delivery(stats, rtt);
         if stats.packets > 0 {
             self.packet_bytes = stats.bytes as f64 / stats.packets as f64;
         }
@@ -879,7 +846,7 @@ impl RateController {
                         if (loss_overshoot || queue_overshoot)
                             && let Some(delivered) = recent_delivery
                         {
-                            self.reset_bandwidth(now, delivered, rtt);
+                            self.reset_bandwidth(now, delivered);
                             self.uncapped_bps = self.max_bandwidth() / (1.0 - self.random_loss());
                         }
                         let target = self.uncapped_bps.min(self.ceiling_bps);
@@ -1422,6 +1389,7 @@ mod tests {
             reorder_distance: 0,
             settled_pn: pn,
             settled_packets: packets,
+            ..SessionStats::default()
         }
     }
 
@@ -1850,6 +1818,7 @@ mod tests {
                     reorder_distance: 0,
                     settled_pn: reported_pn as u64,
                     settled_packets: reported_received as u64,
+                    ..SessionStats::default()
                 };
                 let now = start + step * (i as u32 + 1);
                 controller.on_stats(now, &stats, idle, path.rtt, sent_total as u64);
@@ -2216,49 +2185,6 @@ mod tests {
             assert!(
                 outcome.delivered_bps > 0.8 * 3e9 * busy,
                 "idle_every {idle_every}: {outcome:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resets_keep_what_was_delivered() {
-        // A client taking 5 Gbit/s behind an 8 MiB buffer that stalls 50 ms every 500 ms (4.5
-        // on average), in transfers with gaps: a stall builds the queue, so the reset that
-        // follows measured the stalled window and set the estimate far below the client
-        // (Linux: 2.0–2.7 Gbit/s with a client taking 3–5). For a fountain code the stalls'
-        // overflow costs only discarded packets; pacing below the client costs throughput.
-        let path = Path {
-            capacity_bps: 5e9,
-            queue_packets: 6000.0,
-            stall_every: 50,
-            stall_steps: 5,
-            ..BOTTLENECK
-        };
-        // Steady state, without and with gaps: 0.976 and 0.980 of the client's average when
-        // resets took the latest window, 0.998 and 1.004 with the best of the last three.
-        // (The stalls overflow ~9.6% at any rate near the average: 50 ms at 4.5 Gbit/s is
-        // three times the buffer.)
-        for (idle_every, idle_steps) in [(0, 0), (60, 8)] {
-            let path = Path {
-                idle_every,
-                idle_steps,
-                ..path
-            };
-            let outcome = simulate(
-                adaptive(10_000_000_000),
-                &path,
-                Duration::from_secs(20),
-                Duration::from_secs(10),
-                |_| 0.0,
-            );
-            let busy = if idle_every > 0 {
-                (idle_every - idle_steps) as f64 / idle_every as f64
-            } else {
-                1.0
-            };
-            assert!(
-                outcome.delivered_bps > 0.99 * 4.5e9 * busy,
-                "gaps {idle_every}/{idle_steps}: {outcome:?}"
             );
         }
     }
@@ -2659,7 +2585,6 @@ mod tests {
             entry("base_delays", &controller.base_delays),
             entry("recent_delays", &controller.recent_delays),
             entry("delivery_history", &controller.delivery_history),
-            entry("delivery_windows", &controller.delivery_windows),
             entry("bandwidth_samples", &controller.bandwidth_samples),
             entry("loss_samples", &controller.loss_samples),
             entry("pending_phases", &controller.pending_phases),
@@ -2705,6 +2630,7 @@ mod tests {
                 reorder_distance: 0,
                 settled_pn: if growing { i } else { 1 },
                 settled_packets: if growing { i } else { 1 },
+                ..SessionStats::default()
             };
             controller.on_stats(now, &stats, false, rtt, pn + 1);
             if i == 40_000 {

@@ -176,6 +176,43 @@ impl DataSocket {
         }
     }
 
+    /// How long the datagram read last waited in the receive buffer, from the kernel's receive
+    /// timestamp (Linux; `None` elsewhere). The first call turns timestamps on, so datagrams
+    /// that were already queued report no wait.
+    pub fn last_receive_delay(&self) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::time::{SystemTime, UNIX_EPOCH};
+            // Receive time (CLOCK_REALTIME) of the last datagram read; it also enables
+            // timestamping, which records it for every datagram from then on.
+            const SIOCGSTAMPNS: u64 = 0x8907;
+            let mut stamp = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+            // SAFETY: the ioctl writes one `timespec` through the pointer, which is valid for
+            // that; the value is only read when the call succeeded.
+            let stamp = unsafe {
+                let result =
+                    libc::ioctl(self.io.as_raw_fd(), SIOCGSTAMPNS as _, stamp.as_mut_ptr());
+                if result != 0 {
+                    return None;
+                }
+                stamp.assume_init()
+            };
+            let received = UNIX_EPOCH.checked_add(Duration::new(
+                u64::try_from(stamp.tv_sec).ok()?,
+                u32::try_from(stamp.tv_nsec).ok()?,
+            ))?;
+            // Anything longer is a stamp in another clock base (some virtual devices pass the
+            // sender's departure time through), not a wait.
+            SystemTime::now()
+                .duration_since(received)
+                .map_or(Some(Duration::ZERO), Some)
+                .filter(|&delay| delay < Duration::from_secs(1))
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// Receives one batch of datagrams. Each `meta[i]` describes `bufs[i]`, which may contain
     /// several datagrams of `meta[i].stride` bytes.
     pub async fn recv(

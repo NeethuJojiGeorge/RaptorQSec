@@ -56,6 +56,7 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--prp-rounds` | Feistel rounds of the ESI permutation (default 12) |
 | `--aead` | Allowed algorithms (`aes-256-gcm`, `aes-128-gcm`) |
 | `--no-gso` | Disable UDP segmentation offload |
+| `--ignore-receive-limit` | Testing aid: ignore the rate limit and overload reports of overloaded clients, as when those reports get lost (the client must then protect itself alone; see "Network emulation") |
 
 Open both UDP ports in firewalls. Server memory per session is bounded by the encoders:
 about `2 × max_encoders × block_symbols × symbol_size` (≈ 66 MB with the defaults). Blocks
@@ -235,6 +236,7 @@ the emulation is added on top of the real network to a real server.
 | `--link-rate 100M` | `rate 100mbit` | Bottleneck rate in bits/s |
 | `--queue-limit 1000` | `limit 1000` | Packets that may wait for the bottleneck before tail drop |
 | `--downlink-only` | netem on one host | Impair only server → client (default: both directions) |
+| `--client-cost 3.5us` | (none) | Extra work (busy waiting) per symbol the client stores: a slower client, so that a sender can overload it. Testing aid |
 
 Per direction the model is: loss on entry → bottleneck FIFO (serialization at `--link-rate`,
 tail drop beyond `--queue-limit`) → delay + jitter. Unlike netem, `--queue-limit` counts only
@@ -257,6 +259,18 @@ kernel drops it, shown as `receive-buffer drops`. Without this
 bound the backlog grew without limit and turned client overload into hundreds of milliseconds
 of delay. Receive-buffer drops with a sender that is not faster than usual point at a
 delivery thread that could not get a CPU: compare `--coding-threads` settings.
+
+A client that falls behind (with or without emulation) protects itself before its buffer
+overflows: it starts no new blocks, discards datagrams that waited too long, and announces the
+rate it can take, which the server follows (details in design.md, "Receiver"). Reports then
+show `client overloaded: N packets discarded unprocessed`, and the server's debug statistics
+`client_overload_drops` and `receive_limit_mbps`. To try it on a machine where the client
+is faster than the sender (Windows), slow the client down and make the sender ignore it:
+
+```
+transport bench --size 256M --repeat 3 --delay 25ms --client-cost 3.5us \
+    --fixed-rate --max-rate 4G --ignore-receive-limit
+```
 
 **Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in
 bursts: in a *bad* state every packet is lost, in a *good* state none (netem's `gemodel` with
@@ -304,8 +318,10 @@ The first transfer of a session includes the rate controller's startup; with `--
 transfers start at the learned rate and are usually faster.
 
 Library: set `ClientConfig::impairment = Some(Impairment::symmetric(LinkProfile { .. }))` (or
-`Impairment { downlink, uplink }` for asymmetric paths); `Client::emulation_stats()` returns the
-per-direction counters and `Client::rtt()` the measured RTT.
+`Impairment { downlink, uplink, ..Default::default() }` for asymmetric paths, `client_cost`
+for a slower client); `Client::emulation_stats()` returns the per-direction counters,
+`Client::rtt()` the measured RTT and `Client::overload_drops()` the packets an overloaded
+client discarded.
 
 ## Library
 

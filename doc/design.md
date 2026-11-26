@@ -226,6 +226,106 @@ Feedback snapshots read `highest_pn` *before* locking the state, and the receive
 updates `highest_pn` *after* delivering a symbol, so a snapshot always accounts for every
 packet up to `highest_pn` (the sender relies on this for top-ups).
 
+### Overload protection
+
+A client whose receive buffer overflows loses symbols of most blocks in flight. Each such
+block then needs a full RaptorQ decode instead of none, and the decoding takes CPU from the
+receive path, so the client gets slower the more it drops (Linux: 5.0–5.3 Gbit/s without
+drops, 3.0–3.9 with; "Overloading the receiver costs throughput" under rate control). So the
+client chooses what to drop before the buffer does, and tells the sender, without relying on
+the sender listening or on its reports arriving:
+
+* **Backlog**: how long the datagram being handled waited in the receive buffer. Emulated
+  path: the delay line knows (time since the datagram's delivery time). Real path on Linux:
+  the kernel's receive time of the newest datagram of each receive batch (`SIOCGSTAMPNS`, one
+  ioctl per batch, `DataSocket::last_receive_delay`; quinn-udp does not pass receive
+  timestamps), a lower bound for the batch's other datagrams. Elsewhere: the time since the
+  receive thread last found its socket empty, an upper bound: a client that keeps up under
+  high load can go milliseconds without finding it empty while each datagram waits far less
+  (Windows, sender-limited at ~2.6 Gbit/s: 82 symbols refused in 6 transfers of 256 MiB with
+  refusal at 2 ms, none at 5 ms). A receive call that had to wait for its first datagram
+  has no backlog: counting that wait (the gap between transfers) as backlog discarded each
+  transfer's first datagram as stale and cut the limit to almost nothing, halving goodput.
+* **Refusal** above 5 ms (`REFUSE_BACKLOG`): no new block starts. Symbols of blocks not
+  started are discarded after decryption (`BlockSlot::Refused`), so the blocks in progress
+  keep all theirs. A refused block starts with the first symbol that arrives while the backlog
+  is below 5 ms again; the sender tops it up like a block that lost packets. Refusal is for a
+  sender that does not slow down; the limit below warns one that does at 2 ms already. Normal
+  delivery stays below both (±5 ms emulated jitter at 1.5 Gbit/s: nothing refused).
+* **Stale discard** above 10 ms (`STALE_BACKLOG`): datagrams are discarded before decryption,
+  which is cheap enough to catch up. It bounds the backlog (an 8 MiB buffer holds 13 ms at
+  5 Gbit/s). The datagram is unauthenticated, so the replay window and `highest_pn` stay
+  untouched.
+* **Surplus symbols**: once a block has K symbols it is being decoded; further symbols are
+  discarded if those K were all source symbols (that attempt cannot fail), otherwise up to 8
+  are kept for a follow-up attempt (`MAX_PENDING_SYMBOLS`).
+* Discarded datagrams count as received (`packets`, `bytes` and the settled counters, so the
+  sender's loss measurement sees the path alone) and as `SessionStats::overload_drops`.
+* **Receive limit** (`ReceiveLimiter`, `SessionStats::receive_limit_bps`): while the backlog
+  exceeds 2 ms (`BEHIND_BACKLOG`), 0.9 × the highest rate processed in the last 100 ms,
+  behind or not (every processed rate is at most the capacity; a single interval's rate is
+  low after a stall, or zero when everything in it was discarded, which would have set the
+  first version's limit to 1 bit/s); while every datagram waited at
+  most 1 ms, +2% per 10 ms; in between it holds; lifted after 500 ms without falling behind
+  with arrivals below half of it. Load and CPU speed change, so it is measured all the time.
+  The sender caps its pacing at it (`update_rate_cap`: the minimum of the client's
+  `max_rate` and the newest limit by `timestamp_us`), and growing `overload_drops` end the
+  controller's sender-limited mode (`RateController::on_receiver_overload`), whose 1.25×
+  pacing would otherwise keep overrunning the client. `--ignore-receive-limit`
+  (`SenderConfig::honor_receive_limit = false`) makes a sender ignore both, for testing.
+
+Tried and dropped (Windows testbed below):
+
+* Refusal at 2 ms, together with the limit: an adaptive sender's probes pass 2 ms routinely,
+  and the buffer absorbs them. Refusing then turned away 1,300–3,300 symbols per warm
+  transfer for nothing (each refused block then needs a decode and top-ups), and in one
+  series warm goodput fell to 2.15–2.30 against 2.30–2.34 unprotected. Refusing at 5 ms
+  removed that (below). Against a sender that ignores the client, 5 ms lets about twice as
+  many datagrams go stale (~19,000 against ~10,000 per 256 MiB at 4 Gbit/s), with the same
+  goodput and fewer extra symbols.
+* Pausing the newest block in progress above 5 ms, with refusal at 2 ms (the paused block's
+  symbols discarded until the backlog is below 2 ms again): the stale discards nearly
+  vanished, but blocks decoded from their source symbols alone did not get more common, and
+  goodput did not change.
+
+Against a sender that ignores it, the client still loses throughput: nearly every block loses
+symbols, to the refusal itself or to the stale bound (1–18 of 194 blocks per transfer decoded
+from source symbols alone at 4–8 Gbit/s, against 194 at 2.5), each needs a full decode, and
+refused blocks are repaired with extra symbols (the sender's overhead is 41–67%). Keeping
+blocks whole would need admission by rate (start about capacity/arrival rate of the new
+blocks, never pause a started one). A sender that follows the limit avoids all of it.
+
+Windows testbed: `--client-cost` busy-waits on the emulated client's delivery thread for each
+symbol it stores (discarded ones cost nothing extra, as they cost a real client little),
+since there the sender is otherwise the slower side. With 3.5 µs the client takes about
+2.3–2.4 Gbit/s (warm transfers reach 2.37–2.39; a fixed 2.5 Gbit/s on the wire gives
+2.25–2.27 of goodput with nothing discarded). The unprotected build has all four mechanisms
+disabled (thresholds at an hour, so it never announces a limit; every surplus symbol kept)
+and is otherwise the same code. 50 ms RTT, unprotected data channel, 256 MiB, 2 sessions of
+3 transfers per cell, interleaved; goodput in Gbit/s, overhead = packets sent per source
+symbol − 1; adaptive: warm transfers only:
+
+| Sender | Unprotected client: goodput / overhead | Protected client: goodput / overhead |
+|---|---|---|
+| adaptive | 2.29–2.36 / 2.7–4.7% | 2.34–2.37 / 0.2–1.7% |
+| fixed 4 Gbit/s, ignoring the client | 2.02–2.14 / 40–48% | 2.09–2.12 / 41–49% |
+| fixed 8 Gbit/s, ignoring the client | 1.92–2.08 / 52–70% | 1.95–2.10 / 46–67% |
+| fixed 4 Gbit/s, following the limit | (no limit: as ignoring) | 2.24–2.39 / 0.7–4.6% |
+| fixed 8 Gbit/s, following the limit | (no limit: as ignoring) | 2.30–2.38 / 0.3–9.9% |
+
+* A sender that follows the limit gets the client's capacity at any fixed rate (13–16% more
+  on average than without the protection), discarding 500–20,000 packets per transfer (most
+  in the first transfer, before the first limit) instead of 61,000–125,000. With the limit
+  taken from the latest rate alone (smoothed) instead of the window's maximum, it got
+  2.23–2.33.
+* Adaptive: slightly more goodput and less waste. The unprotected client's buffer drops look
+  like random loss to the sender (loss estimate up to 2.2%), which compensates them with
+  repair symbols the client then has to receive.
+* Against a sender that ignores it, no measurable gain here, nor a loss. This testbed does
+  not reproduce the Linux collapse: the emulated buffer's drops cost the delivery thread
+  nothing, and decoding runs on otherwise idle cores. Whether the protection keeps a Linux
+  client from collapsing remains to be measured there.
+
 ## Rate control (`rate.rs`)
 
 * **Fixed** (`--fixed-rate`): pace at `--max-rate`.
@@ -255,9 +355,9 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     now 1 of 20 (three consecutive slices hit by outages look like overflow). With fewer than
     4 slices (round trips under ~40 ms) the total decides. A standing queue also ends startup,
     in a round without bandwidth growth (see "Standing queue" below), and both overshoot exits
-    reset the bandwidth estimate to what was demonstrably delivered (see "Resets" below).
-    Probing then starts with a drain phase and two cruise phases (instead of six) before the
-    first probe.
+    reset the bandwidth estimate to the delivery rate of the last max(RTT, 100 ms). Probing
+    then starts with a drain phase and two cruise phases (instead of six) before the first
+    probe.
   * Then pacing gains cycle `[1.25, 0.75, 1, 1, 1, 1, 1, 1]` (phase ≥ max(RTT, 100 ms)) around
     the windowed maximum delivery rate (window max(10·RTT, 500 ms)). Once the target reaches
     the configured maximum, the sender paces at the maximum in every phase: a probe could not
@@ -306,8 +406,8 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     over 10 s is the delay without a queue; the excess, as minimum over the last
     max(100 ms, RTT/2) (against jitter and the backlog of brief receiver stalls, which clears
     again), is the standing queue. Above 10 ms (above emulated jitter of ±5 ms, below what an
-    8 MiB receive buffer holds at 5 Gbit/s), the bandwidth estimate is reset to what was
-    demonstrably delivered (see "Resets") and the sender paces at 0.75× until the queue is gone
+    8 MiB receive buffer holds at 5 Gbit/s), the bandwidth estimate is reset to the delivery
+    rate of the last max(RTT, 100 ms) and the sender paces at 0.75× until the queue is gone
     (queue ÷ 0.25, at most max(500 ms, 4·RTT)); the next decision waits for reports on packets
     sent after the drain. It is a reset, not a ceiling: a false alarm costs only the
     estimate's samples. (A first version set a ceiling and, in a simulation with ±5 ms delay
@@ -319,21 +419,32 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
     2 Gbit/s path for a whole transfer), and a delay sample needs a report whose newest packet
     number advanced since the previous report (reports before the first packet carry 0, which
     may be sent only later and faked a minimum 36 ms too low, i.e. a permanent queue).
-  * **Resets: throughput first.** For a fountain code, sending somewhat above what the path or
-    the receiver takes costs only discarded packets; sending below it costs throughput. So a
-    reset (startup overshoot, standing queue) lowers the estimate only to what was
-    demonstrably delivered: the best of the latest delivery window and the last 3 consecutive
-    windows of max(RTT, 100 ms) without idle time (`demonstrated_delivery`). Resets to the
-    latest window alone landed far below the client on Linux: a startup exit at 2.68 Gbit/s
-    after a window at 4.04 (the client takes ~5; that session then ran all its transfers at
-    2.5–2.65), queue resets to 1.90–2.57 with the client delivering 2.9–3.6. A stall builds the
-    queue, so the reset that follows measures the stalled window. Simulated (a 5 Gbit/s
-    client stalling 50 ms per 500 ms, 8 MiB buffer): 0.976 → 0.998 of the client's average
-    delivered (`resets_keep_what_was_delivered`), and on the other simulated paths no less
-    delivered and mostly less overflow (1 Gbit/s bottleneck 1.14 → 0.77%; 1.48 → 1.86% only
-    with drifting delay).
-    Likewise, after a probe that fell short of its rate because the sender ran out of data
-    (a transfer's end), the drain phase is skipped: the gap emptied whatever the probe queued,
+  * **Overloading the receiver costs throughput.** Loss is cheap for a fountain code in round
+    trips, not in CPU: a block whose source symbols all arrive needs no decoding
+    (`raptorq` returns them directly), a single missing one needs a full RaptorQ decode
+    (~3.5 ms per 1.4 MB block, ~0.7 s of CPU per 256 MiB), and the sender adds repair symbols
+    (loss compensation, top-ups). When the receiver's CPU is the limit, its drops make it
+    slower, which makes it drop more. Linux, fixed rate (`--fixed-rate`), unprotected
+    variant, 50 ms RTT, 2 runs × 3 transfers per rate:
+
+    | Fixed rate | Transfers without drops | Transfers with drops |
+    |---|---|---|
+    | 3 / 4 / 5 Gbit/s | 2.70 / 3.47 / 4.20 Gbit/s | none |
+    | 6 Gbit/s | 4.67–5.00 | 2.64 (17.6% dropped) |
+    | 7–10 Gbit/s | 4.78–5.29 | 3.00–3.91 (3.7–13.5% dropped) |
+
+    At 7 Gbit/s the client processed ~515,000 packets/s in a transfer without drops and
+    ~328,000 in one with 12% dropped, busier than before (93–97% against 88%), while the
+    sender sent 21% more packets (34,701 top-up symbols). With ±5 ms jitter and 2% loss
+    (always decoding) goodput peaked at 2.6–2.8 Gbit/s at 3–3.5 Gbit/s and fell to 2.4–2.6
+    with 6–13% drops at 4–5. So the receiver is a bottleneck that must not overflow. A reset
+    to the best of several recent delivery windows (instead of the latest) was tried, on the
+    assumption that overflow costs only discarded packets; it kept the rate up while the
+    client collapsed (Linux: estimate 5.28 Gbit/s with 2.54 delivered, 10.7% dropped) and was
+    reverted. The simulator cannot show this: its receivers keep their capacity whatever they
+    drop.
+  * After a probe that fell short of its rate because the sender ran out of data (a
+    transfer's end), the drain phase is skipped: the gap emptied whatever the probe queued,
     and the next transfer began at 0.75× of the estimate for 100 ms.
   * **Sender-limited.** Once the estimate is accurate, a sender whose own speed (CPU) is the
     limit paces at about that speed: drain phases at 0.75× and cruise phases at exactly the
@@ -1097,8 +1208,10 @@ A non-interleaved matrix run had shown all scenarios 5–12% lower, which was ma
   digest, empty/tiny objects, concurrent fetches, mutual TLS and token enforcement, untrusted
   server certificates, adaptive rate with AES-128-GCM, latency + normal jitter + loss in both
   directions, an emulated bottleneck, burst loss with correlated jitter, encoder eviction and
-  rebuild under loss (tiny encoder budget), and the pre-feedback pause (limit lowered to 50
-  packets on the server, and separately advertised as 50 by the client). These were checked by
+  rebuild under loss (tiny encoder budget), the pre-feedback pause (limit lowered to 50
+  packets on the server, and separately advertised as 50 by the client), and an overloaded
+  client (`client_cost` 40 µs, ~0.3 Gbit/s) against a sender at a fixed 400 Mbit/s that
+  ignores its limit and overload reports. These were checked by
   mutation: injecting a panic into the rebuild and resume paths makes them fail, and the
   client-advertised variant passes again when the server ignores `early_packets`.
 * Outage tests switch the emulator's `Link::set_blackout` once data flows: an uplink outage

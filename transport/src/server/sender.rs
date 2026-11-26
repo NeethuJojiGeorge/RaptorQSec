@@ -100,6 +100,9 @@ pub struct SenderConfig {
     /// A transfer fails when the client has sent no feedback for it for this long, or when
     /// its feedback has shown no new data arriving for this long while the sender sends.
     pub feedback_timeout: Duration,
+    /// Follow the client's announced limit and overload reports (`SessionStats`). Off only to
+    /// test a client against a sender that ignores them (or whose reports get lost).
+    pub honor_receive_limit: bool,
 }
 
 impl Default for SenderConfig {
@@ -124,6 +127,7 @@ impl Default for SenderConfig {
             tail_max_margin: 0.1,
             pre_feedback_packets: u64::from(DEFAULT_EARLY_PACKETS),
             feedback_timeout: Duration::from_secs(10),
+            honor_receive_limit: true,
         }
     }
 }
@@ -456,6 +460,13 @@ struct SessionSender {
     app_limited: bool,
     last_send_error: Option<Instant>,
     counters: SessionCounters,
+    /// The rate the client last said it can take (`SessionStats::receive_limit_bps`).
+    receive_limit_bps: Option<u64>,
+    /// Receiver timestamp of the newest `Stats` applied to `receive_limit_bps` (datagrams
+    /// can arrive reordered).
+    receive_limit_at_us: u64,
+    /// The client's overload drops reported so far.
+    overload_drops: u64,
 }
 
 impl SessionSender {
@@ -507,6 +518,9 @@ impl SessionSender {
             app_limited: true,
             last_send_error: None,
             counters: SessionCounters::default(),
+            receive_limit_bps: None,
+            receive_limit_at_us: 0,
+            overload_drops: 0,
         }
     }
 
@@ -622,9 +636,28 @@ impl SessionSender {
                 // Packets queued in the current send batch already carry their numbers; they
                 // were paced at the previous rate but are few (one GSO batch).
                 let next_pn = self.next_pn.load(Ordering::Relaxed);
+                // The client discarded packets because it was overloaded: it, not this
+                // sender's CPU or the path, is the limit.
+                if stats.overload_drops > self.overload_drops {
+                    self.counters.receiver_overload_drops +=
+                        stats.overload_drops - self.overload_drops;
+                    self.overload_drops = stats.overload_drops;
+                    if self.config.honor_receive_limit {
+                        self.rate.on_receiver_overload();
+                    }
+                }
                 self.rate
                     .on_stats(Instant::now(), &stats, self.app_limited, rtt, next_pn);
                 self.app_limited = false;
+                if self.config.honor_receive_limit && stats.timestamp_us >= self.receive_limit_at_us
+                {
+                    self.receive_limit_at_us = stats.timestamp_us;
+                    let limit = (stats.receive_limit_bps > 0).then_some(stats.receive_limit_bps);
+                    if limit != self.receive_limit_bps {
+                        self.receive_limit_bps = limit;
+                        self.update_rate_cap();
+                    }
+                }
             }
         }
     }
@@ -724,6 +757,7 @@ impl SessionSender {
                     session_idle_at_start: self.counters.idle,
                     session_idle_tail_at_start: self.counters.idle_tail,
                     session_paced_at_start: self.counters.paced,
+                    session_overload_drops_at_start: self.counters.receiver_overload_drops,
                     ..TransferCounters::default()
                 },
                 packets_sent: 0,
@@ -741,11 +775,13 @@ impl SessionSender {
         Some(state)
     }
 
+    /// Caps the rate at the lowest of the transfers' requested maxima and the client's limit.
     fn update_rate_cap(&mut self) {
         let cap = self
             .transfers
             .values()
             .filter_map(|transfer| transfer.max_rate_bps)
+            .chain(self.receive_limit_bps)
             .min();
         self.rate.set_cap(cap);
     }
@@ -1248,6 +1284,13 @@ impl SessionSender {
                 .paced
                 .saturating_sub(counters.session_paced_at_start))
             .as_millis() as u64,
+            client_overload_drops = self
+                .counters
+                .receiver_overload_drops
+                .saturating_sub(counters.session_overload_drops_at_start),
+            receive_limit_mbps = self
+                .receive_limit_bps
+                .map_or(-1, |bps| (bps / 1_000_000) as i64),
             rate_mbps = (self.rate.rate_bps() / 1e6) as u64,
             loss_estimate = format_args!("{:.4}", self.rate.loss_estimate()),
             rtt_ms = self.rtt.as_secs_f64() * 1e3,
@@ -1266,6 +1309,8 @@ struct SessionCounters {
     idle_tail: Duration,
     /// Time spent waiting for the pacer.
     paced: Duration,
+    /// Packets the client discarded because it was overloaded (from its reports).
+    receiver_overload_drops: u64,
 }
 
 /// Per-transfer statistics, logged at debug level when the transfer completes.
@@ -1281,6 +1326,7 @@ struct TransferCounters {
     session_idle_at_start: Duration,
     session_idle_tail_at_start: Duration,
     session_paced_at_start: Duration,
+    session_overload_drops_at_start: u64,
 }
 
 impl SessionSender {

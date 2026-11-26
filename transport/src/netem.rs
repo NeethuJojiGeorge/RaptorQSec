@@ -293,6 +293,11 @@ pub struct Impairment {
     pub downlink: LinkProfile,
     /// Client to server.
     pub uplink: LinkProfile,
+    /// Extra work per stored symbol on the emulated client's delivery thread (busy waiting,
+    /// so it competes for the CPU like real work): a slower client, so that a sender can
+    /// overload it where the client is otherwise the faster side (Windows). Discarded symbols
+    /// cost nothing extra, as they cost a real client little. Testing aid.
+    pub client_cost: Duration,
 }
 
 impl Impairment {
@@ -301,6 +306,7 @@ impl Impairment {
         Impairment {
             downlink: profile.clone(),
             uplink: profile,
+            client_cost: Duration::ZERO,
         }
     }
 
@@ -309,11 +315,12 @@ impl Impairment {
         Impairment {
             downlink: profile,
             uplink: LinkProfile::default(),
+            client_cost: Duration::ZERO,
         }
     }
 
     pub fn is_transparent(&self) -> bool {
-        self.downlink.is_transparent() && self.uplink.is_transparent()
+        self.downlink.is_transparent() && self.uplink.is_transparent() && self.client_cost.is_zero()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -671,7 +678,8 @@ impl<T: Send + 'static> DelayLine<T> {
     /// Starts the delivery task on the current tokio runtime. The task ends once every handle
     /// is dropped and all queued datagrams have been delivered.
     pub fn spawn(link: Arc<Mutex<Link>>, deliver: impl FnMut(T) + Send + 'static) -> DelayLine<T> {
-        Self::spawn_with_task(link, None, deliver).0
+        let mut deliver = deliver;
+        Self::spawn_with_task(link, None, move |item, _| deliver(item)).0
     }
 
     /// Like [`spawn`](Self::spawn), also returning the delivery task, which completes once
@@ -682,10 +690,12 @@ impl<T: Send + 'static> DelayLine<T> {
     /// receiving application: datagrams arriving while it is full are dropped (counted as
     /// `receive_drops`). Without it, a `deliver` slower than the arrivals made the backlog grow
     /// without bound, turning an overloaded receiver into queueing delay instead of loss.
+    /// `deliver` also gets how long the datagram waited past its delivery time (in that
+    /// buffer), as a real receiver learns from kernel receive timestamps.
     pub fn spawn_with_task(
         link: Arc<Mutex<Link>>,
         receive_buffer: Option<usize>,
-        deliver: impl FnMut(T) + Send + 'static,
+        deliver: impl FnMut(T, Duration) + Send + 'static,
     ) -> (DelayLine<T>, tokio::task::JoinHandle<()>) {
         let (queue, pending) = unbounded_channel();
         let task = tokio::spawn(deliver_loop(pending, link.clone(), receive_buffer, deliver));
@@ -952,7 +962,7 @@ async fn deliver_loop<T>(
     mut pending: UnboundedReceiver<Scheduled<T>>,
     link: Arc<Mutex<Link>>,
     receive_buffer: Option<usize>,
-    mut deliver: impl FnMut(T),
+    mut deliver: impl FnMut(T, Duration),
 ) {
     let mut schedule = Schedule::new();
     // Datagrams past their delivery time that `deliver` has not taken yet (the receive buffer).
@@ -996,7 +1006,7 @@ async fn deliver_loop<T>(
                 late += 1;
                 max_lateness = max_lateness.max(lateness);
             }
-            deliver(item.item);
+            deliver(item.item, lateness);
             delivered += 1;
         }
         if let Some(load) = &mut load {
@@ -1691,7 +1701,7 @@ mod tests {
         // A receive buffer of 20 datagrams: a receiver that keeps up never fills it, even with
         // several datagrams falling due at once under jitter.
         let (line, _task) =
-            DelayLine::spawn_with_task(link.clone(), Some(2000), move |sent: Instant| {
+            DelayLine::spawn_with_task(link.clone(), Some(2000), move |sent: Instant, _| {
                 let _ = tx.send((sent, Instant::now()));
             });
         for _ in 0..200 {
@@ -1884,7 +1894,7 @@ mod tests {
             let link = Link::shared(LinkProfile::default());
             let (tx, mut rx) = unbounded_channel();
             let (line, task) =
-                DelayLine::spawn_with_task(link.clone(), receive_buffer, move |i: u32| {
+                DelayLine::spawn_with_task(link.clone(), receive_buffer, move |i: u32, _| {
                     let _ = tx.send(i);
                 });
             // All 100 datagrams of 100 bytes are due before the receiver takes any of them

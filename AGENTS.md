@@ -146,6 +146,27 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   for sinks that keep nothing, which the sender's `within_run_ahead` (two windows past the
   completed prefix) bounds; late packets of finished transfers never enter the early buffer.
   `FileSink` opens its file for reading too.
+* Client overload protection (`client/receiver.rs`, design.md "Overload protection"): the
+  client must protect itself without the sender's help (reports can be lost, senders can
+  ignore them). Datagrams past `STALE_BACKLOG` are discarded *before* decryption and must not
+  touch the replay window or `highest_pn` (they are unauthenticated); discarded and refused
+  datagrams count as received (`packets`, `bytes`, settled counters) and in
+  `overload_drops`, never as loss, or the sender's random-loss compensation would add repair
+  for the client's own drops. The backlog must not overstate the wait: an overstated backlog
+  refuses blocks of a client that keeps up, and every refused block costs a full decode. The
+  real path measures it on Linux with `SIOCGSTAMPNS` (`DataSocket::last_receive_delay`); the
+  fallback elsewhere (time since the socket was last empty) is an upper bound, and a receive
+  call that had to wait for its first datagram has none (counting the gap between transfers
+  as backlog halved plain-loopback goodput). The limit comes from the highest processing
+  rate of the last 100 ms, not the latest one (from the code, not observed: one stall would
+  cut it to half the capacity, an interval with only discarded datagrams to 1 bit/s).
+  `REFUSE_BACKLOG` (5 ms) must stay above normal delivery jitter (checked: ±5 ms emulated
+  jitter refuses nothing) and above what an adaptive sender's probes cause (at 2 ms it
+  refused blocks during every probe); the limit (`BEHIND_BACKLOG`, 2 ms) is the early
+  signal. Judge changes on the testbed in design.md (`--client-cost`,
+  `--ignore-receive-limit`, `--fixed-rate`) against the same build with the mechanisms
+  disabled, and by "decode attempts (... from source symbols alone)" in the bench report:
+  blocks that lost nothing need no decoding.
 * Every queue in `RateController` is bounded by count, not only by its time window (a client
   controls report timing and contents): append with `push_bounded` (drops the oldest first,
   so the allocation never exceeds the cap; pushing first and trimming after doubles it). The
@@ -154,14 +175,14 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Rate control also bounds the standing queue by one-way delay: the sender must call
   `RateController::on_send` for every data packet (send times by packet number; reports give
   the newest packet number and the receiver's time). A queue above 10 ms (minimum over 100 ms)
-  resets the bandwidth estimate and drains; keep it a reset, not a ceiling (a ceiling plus
-  jitter killed startup in simulation). Throughput comes first: for a fountain code, sending
-  above the capacity costs only discarded packets, sending below it costs throughput. So
-  resets (also startup's overshoot exit) go no lower than what was demonstrably delivered
-  (`demonstrated_delivery`: best of the latest and the last 3 delivery windows), not the
-  latest window alone, which caught slow moments of the client
-  (`resets_keep_what_was_delivered`). Judge a change by goodput first, then by waste.
-  Bandwidth samples span
+  resets the bandwidth estimate to the delivered rate and drains; keep it a reset, not a
+  ceiling (a ceiling plus jitter killed startup in simulation). Do not assume overflow is
+  free because the code is a fountain code: drops turn blocks that need no decoding into
+  full RaptorQ decodes and make the sender add repair symbols, so a CPU-bound receiver that
+  starts dropping collapses (Linux, fixed rate above the client: 5.0–5.3 Gbit/s without
+  drops, 3.0–3.9 with). A reset floor that kept the rate up was tried and reverted. Check
+  such claims with `--fixed-rate` sweeps; the simulator's receivers do not slow down when
+  they drop. Bandwidth samples span
   max(RTT, 100 ms) outside startup and phases must last at least as long (shorter samples
   follow noise and stall catch-up peaks; shorter phases average the probe away). Judge
   changes by the first 2 s too, not only steady state: `print_simulated_paths` prints both,
@@ -245,6 +266,12 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   less. Scripts run `transport` with `--log error`, so `check_socket_buffers` in
   `scripts/common.sh` checks the limits up front, using `--socket-buffer` from the arguments
   it is given (`PROC_NET_CORE` overrides `/proc/sys/net/core` for testing).
+* An overloadable client where the sender is the slower side (Windows): `--client-cost 3.5us`
+  (busy wait per stored symbol on the emulated delivery thread, `Impairment::client_cost`;
+  capacity ~2.27 Gbit/s), and `--ignore-receive-limit` on `bench`/`server`
+  (`SenderConfig::honor_receive_limit`) for a sender that ignores the client's limit and
+  overload reports. The bench report then shows `client overloaded: ...`;
+  `overloaded_client_completes_against_a_sender_that_ignores_it` (end-to-end) covers it.
 * `tests/decode_order.rs` (ignored; run with `--release ... -- --ignored --nocapture`) compares
   decoding cost and failure rate for consecutive vs permuted repair ESIs.
 * `netem::Link::with_seed` gives deterministic link decisions for unit tests.

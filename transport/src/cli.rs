@@ -141,6 +141,10 @@ struct SenderTuning {
     /// Disable UDP segmentation offload (GSO/USO).
     #[arg(long)]
     no_gso: bool,
+    /// Ignore the client's announced rate limit and overload reports, as a sender whose
+    /// reports get lost would (testing aid: the client must then protect itself alone).
+    #[arg(long)]
+    ignore_receive_limit: bool,
 }
 
 impl SenderTuning {
@@ -181,6 +185,7 @@ impl SenderTuning {
         config.sender.tail_max_margin = self.tail_max_margin;
         config.sender.feedback_timeout = self.feedback_timeout;
         config.sender.prp_rounds = self.prp_rounds;
+        config.sender.honor_receive_limit = !self.ignore_receive_limit;
         config.aead = self.aead.clone();
         config.enable_gso = !self.no_gso;
     }
@@ -334,6 +339,11 @@ struct NetemArgs {
     /// Impair only the server-to-client direction (by default both directions).
     #[arg(long)]
     downlink_only: bool,
+    /// Extra work per stored symbol on the client's delivery thread (e.g. 3.5us, busy
+    /// waiting): a slower client, so that the sender can overload it (testing aid; turns on
+    /// the emulated path).
+    #[arg(long, default_value = "0us", value_parser = parse_duration)]
+    client_cost: Duration,
 }
 
 impl NetemArgs {
@@ -350,14 +360,16 @@ impl NetemArgs {
             queue_limit: self.queue_limit,
         };
         profile.validate()?;
-        if profile.is_transparent() {
+        if profile.is_transparent() && self.client_cost.is_zero() {
             return Ok(None);
         }
-        Ok(Some(if self.downlink_only {
+        let mut impairment = if self.downlink_only {
             Impairment::downlink(profile)
         } else {
             Impairment::symmetric(profile)
-        }))
+        };
+        impairment.client_cost = self.client_cost;
+        Ok(Some(impairment))
     }
 }
 
@@ -634,10 +646,17 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
                 "emulated uplink   (client -> server): {}",
                 impairment.uplink
             );
+            if !impairment.client_cost.is_zero() {
+                println!(
+                    "emulated client: {} of extra work per received datagram",
+                    format_duration(impairment.client_cost)
+                );
+            }
         }
     }
     println!("{} (shared by server and client)", coding_threads_line());
     let mut totals = EmulationTotals::default();
+    let mut overload_drops = 0;
     for run in 0..args.repeat {
         let object = ObjectId::Random {
             seed: args.seed + u64::from(run),
@@ -647,6 +666,16 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
             .fetch(&object, Output::Discard, &FetchOptions::default())
             .await?;
         print_report(&report);
+        let drops = client.overload_drops();
+        if drops > overload_drops {
+            println!(
+                "  client overloaded: {} packets discarded unprocessed ({} symbols of blocks \
+                 it did not start, the rest stale in its receive buffer)",
+                drops - overload_drops,
+                report.counters.refused
+            );
+        }
+        overload_drops = drops;
         print_emulation(&client, &mut totals);
     }
     client.close().await;
@@ -677,11 +706,13 @@ fn print_report(report: &FetchReport) {
     // packets the network lost.
     let excess = counters.symbols_received as f64 / report.source_symbols.max(1) as f64 - 1.0;
     let mut line = format!(
-        "  {} symbols received ({:+.2}% vs source symbols), {} decode attempts ({} failed)",
+        "  {} symbols received ({:+.2}% vs source symbols), {} decode attempts ({} failed, {} \
+         from source symbols alone)",
         counters.symbols_received,
         excess * 100.0,
         counters.decode_attempts,
-        counters.decode_failures
+        counters.decode_failures,
+        counters.source_only
     );
     if counters.over_budget > 0 {
         line.push_str(&format!(
