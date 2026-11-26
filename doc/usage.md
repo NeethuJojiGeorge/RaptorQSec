@@ -42,8 +42,8 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--max-rate`, `--initial-rate`, `--fixed-rate` | Rate control (bits/s, e.g. `500M`, `10G`) |
 | `--max-udp-payload` | Largest datagram (default 1400; symbols are 45 bytes smaller) |
 | `--socket-buffer` | Send/receive buffer of the data socket, 64K to 1G (default 8M; `bench` uses it on both ends). Linux grants at most `net.core.rmem_max`/`wmem_max`; the transport warns when it got less |
-| `--block-symbols` | Max source symbols per block (default 1024, ≤ 56403) |
-| `--window` | Blocks per transfer in flight, i.e. sent but not yet reported decoded (default 128); should cover the bandwidth-delay product |
+| `--block-symbols` | Max source symbols per block (default 256, ≤ 56403). Larger blocks spend fewer symbols beyond K at high loss but are slower: concurrent encoding and decoding of large blocks pushes the packet threads' data out of the CPU cache (design.md, "Block size and the cache") |
+| `--window` | Blocks per transfer in flight, i.e. sent but not yet reported decoded (default 512, ~177 MB at the default block size); should cover the bandwidth-delay product, so scale it with `--block-symbols` |
 | `--max-encoders` | Block encoders held in memory per session (default 24, at least 2 × `--interleave`) |
 | `--interleave` | Each packet is drawn at random from this many oldest blocks with budget left (default 8; 0 = all) |
 | `--extra-symbols` | Symbols beyond K in a block's first budget (default 0) |
@@ -56,10 +56,9 @@ transport server --listen 0.0.0.0:4433 --data-port 4434 \
 | `--prp-rounds` | Feistel rounds of the ESI permutation (default 12) |
 | `--aead` | Allowed algorithms (`aes-256-gcm`, `aes-128-gcm`) |
 | `--no-gso` | Disable UDP segmentation offload |
-| `--ignore-receive-limit` | Testing aid: ignore the rate limit and overload reports of overloaded clients, as when those reports get lost (the client must then protect itself alone; see "Network emulation") |
 
 Open both UDP ports in firewalls. Server memory per session is bounded by the encoders:
-about `2 × max_encoders × block_symbols × symbol_size` (≈ 66 MB with the defaults). Blocks
+about `2 × max_encoders × block_symbols × symbol_size` (≈ 17 MB with the defaults). Blocks
 waiting for feedback keep only metadata; if one needs a top-up after its encoder was evicted,
 the encoder is rebuilt. The client holds a partially received block (up to
 `block_symbols × symbol_size`) for each block in flight that it has not decoded yet.
@@ -258,18 +257,20 @@ the client's socket (`--socket-buffer`, default 8 MiB), and the overflow is drop
 kernel drops it, shown as `receive-buffer drops`. Without this
 bound the backlog grew without limit and turned client overload into hundreds of milliseconds
 of delay. Receive-buffer drops with a sender that is not faster than usual point at a
-delivery thread that could not get a CPU: compare `--coding-threads` settings.
+delivery thread slowed by concurrent encoding and decoding (waiting for a CPU, or its data
+pushed out of the cache by large blocks): compare `--coding-threads` and `--block-symbols`
+settings.
 
 A client that falls behind (with or without emulation) protects itself before its buffer
-overflows: it starts no new blocks, discards datagrams that waited too long, and announces the
-rate it can take, which the server follows (details in design.md, "Receiver"). Reports then
+overflows, without asking the server for anything: it starts no new blocks and discards
+datagrams that waited too long (details in design.md, "Overload protection"). Reports then
 show `client overloaded: N packets discarded unprocessed`, and the server's debug statistics
-`client_overload_drops` and `receive_limit_mbps`. To try it on a machine where the client
-is faster than the sender (Windows), slow the client down and make the sender ignore it:
+`client_overload_drops`. To try it where the client is faster than the sender (Windows, or
+Linux with the default block size), slow the client down; a fixed rate ignores the client:
 
 ```
 transport bench --size 256M --repeat 3 --delay 25ms --client-cost 3.5us \
-    --fixed-rate --max-rate 4G --ignore-receive-limit
+    --fixed-rate --max-rate 4G
 ```
 
 **Burst loss** (`--loss-burst`) keeps the average loss at `--loss` but concentrates it in

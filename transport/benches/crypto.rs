@@ -1,6 +1,7 @@
 //! Microbenchmarks of the per-packet work on the data path: the packet AEAD and the keyed ESI
 //! permutation, with RaptorQ coding as the reference they compete with for the sender and
-//! receive threads. Default data packets: 1352-byte symbols, 1397-byte UDP payloads, K = 1024.
+//! receive threads. Default data packets: 1352-byte symbols, 1397-byte UDP payloads, K = the
+//! default block size (`DEFAULT_BLOCK_SYMBOLS`).
 //!
 //! `cargo bench -p transport --bench crypto`
 
@@ -18,7 +19,7 @@ use transport::crypto::{
 use transport::wire::packet::{Header, PacketType, data_packet_len, open_packet, seal_packet};
 
 const SYMBOL_SIZE: u16 = 1352;
-const K: u32 = 1024;
+const K: u32 = transport::layout::DEFAULT_BLOCK_SYMBOLS;
 
 fn header(packet_number: u64) -> Header {
     Header {

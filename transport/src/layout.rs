@@ -12,8 +12,14 @@ use serde::{Deserialize, Serialize};
 
 /// K'_max of RFC 6330: the largest number of source symbols in one block.
 pub const MAX_BLOCK_SYMBOLS: u32 = 56403;
-/// Default target number of source symbols per block.
-pub const DEFAULT_BLOCK_SYMBOLS: u32 = 1024;
+/// Default target number of source symbols per block (~350 KB at the default symbol size).
+/// Each block being encoded or decoded works through all of its symbols, and on an 8-core
+/// machine with a 16 MB L3 cache, concurrent 1024-symbol blocks (1.4 MB) pushed the packet
+/// threads' data out of the cache: every packet cost more, and an overloaded client collapsed
+/// (5.3 → 3.0 Gbit/s). RaptorQ's work per byte is the same within 5% from 256 to 1024 symbols;
+/// 256 gave 29–44% more goodput in the benchmark matrix, at the cost of more symbols beyond K
+/// at high loss (6.1% against 1.5% at 10% loss). See doc/design.md, "Block size and the cache".
+pub const DEFAULT_BLOCK_SYMBOLS: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockLayout {

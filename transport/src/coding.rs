@@ -7,7 +7,10 @@
 //! thread, for tens of milliseconds, the socket's (or the emulated) receive buffer overflows,
 //! and the extra loss means more repair symbols to decode, which feeds the overload. rayon's
 //! global pool has one thread per CPU, so the pool here has its own size: by default half the
-//! available CPUs (on SMT machines about one per physical core).
+//! available CPUs (on SMT machines about one per physical core). How much data the running
+//! jobs touch matters as well: concurrent jobs on 1024-symbol blocks pushed the packet threads'
+//! data out of the CPU cache and made every packet more expensive, with the CPUs mostly idle;
+//! hence the 256-symbol default (doc/design.md, "Block size and the cache").
 
 use std::sync::OnceLock;
 

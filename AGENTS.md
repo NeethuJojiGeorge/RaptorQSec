@@ -18,7 +18,7 @@ checks do not need asking.
 
 ```
 cargo build -p transport                     # default member is transport
-cargo test -p transport                      # unit + end-to-end tests (~15–40 s)
+cargo test -p transport                      # unit + end-to-end tests (~10–20 s)
 cargo test -p raptorq --release              # upstream suite
 cargo test --release -p transport --lib full_repair_domain -- --ignored   # exhaustive PRP check
 cargo clippy -p transport --all-targets      # keep warning-free
@@ -147,26 +147,36 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   completed prefix) bounds; late packets of finished transfers never enter the early buffer.
   `FileSink` opens its file for reading too.
 * Client overload protection (`client/receiver.rs`, design.md "Overload protection"): the
-  client must protect itself without the sender's help (reports can be lost, senders can
-  ignore them). Datagrams past `STALE_BACKLOG` are discarded *before* decryption and must not
-  touch the replay window or `highest_pn` (they are unauthenticated); discarded and refused
-  datagrams count as received (`packets`, `bytes`, settled counters) and in
-  `overload_drops`, never as loss, or the sender's random-loss compensation would add repair
-  for the client's own drops. The backlog must not overstate the wait: an overstated backlog
-  refuses blocks of a client that keeps up, and every refused block costs a full decode. The
-  real path measures it on Linux with `SIOCGSTAMPNS` (`DataSocket::last_receive_delay`); the
-  fallback elsewhere (time since the socket was last empty) is an upper bound, and a receive
-  call that had to wait for its first datagram has none (counting the gap between transfers
-  as backlog halved plain-loopback goodput). The limit comes from the highest processing
-  rate of the last 100 ms, not the latest one (from the code, not observed: one stall would
-  cut it to half the capacity, an interval with only discarded datagrams to 1 bit/s).
-  `REFUSE_BACKLOG` (5 ms) must stay above normal delivery jitter (checked: ±5 ms emulated
-  jitter refuses nothing) and above what an adaptive sender's probes cause (at 2 ms it
-  refused blocks during every probe); the limit (`BEHIND_BACKLOG`, 2 ms) is the early
-  signal. Judge changes on the testbed in design.md (`--client-cost`,
-  `--ignore-receive-limit`, `--fixed-rate`) against the same build with the mechanisms
-  disabled, and by "decode attempts (... from source symbols alone)" in the bench report:
-  blocks that lost nothing need no decoding.
+  client protects itself by discarding, and asks nothing of the sender (it would react a
+  round trip late; an announced rate limit was tried and removed in control protocol 5).
+  Datagrams past the stale threshold are discarded *before* decryption and must not touch the
+  replay window or `highest_pn` (they are unauthenticated); discarded and refused datagrams
+  count as received (`packets`, `bytes`, settled counters) and in `overload_drops`, never as
+  loss, or the sender's random-loss compensation would add repair for the client's own drops.
+  Thresholds are shares of the receive buffer's capacity in time (`REFUSE_FILL`,
+  `STALE_FILL` × buffer size / processing speed): fixed millisecond thresholds discarded on
+  stalls the buffer absorbs (2.8% self-inflicted loss at 2 Gbit/s with 100 ms RTT). The
+  processing speed (`SpeedMeter`) counts only stored symbols per busy second; cheap
+  datagrams counted as processed made it look up to twice as high. The backlog must not
+  overstate the wait: the real path measures it on Linux with `SIOCGSTAMPNS`
+  (`DataSocket::last_receive_delay`); the fallback elsewhere (time since the socket was last
+  empty) is an upper bound, and a receive call that had to wait for its first datagram has
+  none (counting the gap between transfers as backlog halved plain-loopback goodput). Judge
+  changes with a client slower than the sender (`--client-cost`, `--fixed-rate`) against the
+  same build with the mechanisms disabled, and by "decode attempts (... from source symbols
+  alone)" in the bench report: blocks that lost nothing need no decoding.
+* Block size and the cache (design.md, "Block size and the cache"): the default is 256 source
+  symbols per block (window 512 blocks). With 1024 symbols, concurrent encoding and decoding
+  pushed the packet threads' data out of the CPU cache: every packet cost the sender and the
+  client's delivery thread more (13–50% more CPU per packet with 7 coding threads, with the
+  machine ≤ 24% busy), and an overloaded Linux client collapsed (5.3 → 3 Gbit/s). It was not
+  CPU, waiting, the allocator or core sharing (each measured), nor coding work (the same per
+  byte from 256 to 1024 symbols). Anything that raises the memory touched by concurrent
+  coding jobs or by the packet threads (block size, interleave, coding threads, per-symbol
+  storage) must be judged on Linux by CPU time per packet of the packet threads
+  (`thread_cpu_ms` in the sender statistics, `cpu_pct` in the delivery thread's load line)
+  and goodput under a fixed rate above the client's capacity, not by CPU usage. The window
+  counts blocks: scale it with the block size.
 * Every queue in `RateController` is bounded by count, not only by its time window (a client
   controls report timing and contents): append with `push_bounded` (drops the oldest first,
   so the allocation never exceeds the cap; pushing first and trimming after doubles it). The
@@ -178,9 +188,10 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   resets the bandwidth estimate to the delivered rate and drains; keep it a reset, not a
   ceiling (a ceiling plus jitter killed startup in simulation). Do not assume overflow is
   free because the code is a fountain code: drops turn blocks that need no decoding into
-  full RaptorQ decodes and make the sender add repair symbols, so a CPU-bound receiver that
-  starts dropping collapses (Linux, fixed rate above the client: 5.0–5.3 Gbit/s without
-  drops, 3.0–3.9 with). A reset floor that kept the rate up was tried and reverted. Check
+  full RaptorQ decodes and make the sender add repair symbols, so a receiver at its limit
+  that starts dropping gets slower (Linux, fixed rate above the client, 1024-symbol blocks:
+  5.0–5.3 Gbit/s without drops, 3.0–3.9 with; mostly a cache effect, see "Block size and the
+  cache" above). A reset floor that kept the rate up was tried and reverted. Check
   such claims with `--fixed-rate` sweeps; the simulator's receivers do not slow down when
   they drop. Bandwidth samples span
   max(RTT, 100 ms) outside startup and phases must last at least as long (shorter samples
@@ -253,24 +264,34 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   late feedback); "delay line delivered items late" (`transport::netem=debug`) and a large
   sender `idle_ms` are the signs if it ever reappears (`doc/design.md`, "Linux caveat").
   Receive-buffer drops that appear with random loss but not without it, at the same rate, point
-  at the delivery thread waiting for a CPU (coding work); compare `--coding-threads` values and
-  the user CPU time (`time`) of the runs. Kernel drops before the emulator show in the matrix
-  column `pre_emu`, and on Linux in `RcvbufErrors` (`/proc/net/snmp`). `transport::netem=debug`
-  logs the delivery thread's load every 200 ms (`delivery thread load`: shares of wall time in
-  the emulator's schedule and in delivery; `trace-bench` shows the maximum per transfer):
-  with reordering, delivery itself costs ~20% more (Windows: 44–48% against 35–41% of wall
-  time at ~290,000 datagrams per second), which a real receiver pays too.
+  at the delivery thread slowed by coding work (waiting for a CPU, or its data pushed out of
+  the cache by large blocks); compare `--coding-threads` and `--block-symbols` values. Kernel
+  drops before the emulator show in the matrix column `pre_emu`, and on Linux in
+  `RcvbufErrors` (`/proc/net/snmp`). `transport::netem=debug` logs the delivery thread's load
+  every 200 ms (`delivery thread load`: shares of wall time in the emulator's schedule and in
+  delivery, and on Linux the thread's CPU share, context switches and page faults;
+  `trace-bench` shows the maximum per transfer): with reordering, delivery itself costs ~20%
+  more (Windows: 44–48% against 35–41% of wall time at ~290,000 datagrams per second), which a
+  real receiver pays too. The emulator's delivery thread spins through the last millisecond
+  before each delivery time (timer precision), so at Gbit/s rates its CPU share exceeds its
+  busy share. `transport::client::receiver=debug` logs the client's measured processing
+  speed, backlog, thresholds and discards every 200 ms (`client receive load`).
+* Per-thread costs on Linux: the sender statistics (`transport::server::sender=debug`) carry
+  the sender thread's `thread_cpu_ms`, context switches and page faults per transfer
+  (`util::ThreadUsage`, `getrusage(RUSAGE_THREAD)`): CPU time well below the busy time
+  (elapsed − idle − paced) means waiting, equal means computing. `sudo perf stat -e
+  cycles,instructions,cache-references,cache-misses -- transport ...` gives the process's
+  instructions per cycle and cache misses (Ubuntu blocks `perf` for normal users).
 * Socket buffers: `DataSocket::bind` reads back what the OS granted (Linux reports twice the
   usable size and caps requests at `net.core.rmem_max`/`wmem_max`; Windows grants anything up
   to `MAX_SOCKET_BUFFER`, 1 GiB, beyond which C `int` sizes overflow) and warns when it got
   less. Scripts run `transport` with `--log error`, so `check_socket_buffers` in
   `scripts/common.sh` checks the limits up front, using `--socket-buffer` from the arguments
   it is given (`PROC_NET_CORE` overrides `/proc/sys/net/core` for testing).
-* An overloadable client where the sender is the slower side (Windows): `--client-cost 3.5us`
-  (busy wait per stored symbol on the emulated delivery thread, `Impairment::client_cost`;
-  capacity ~2.27 Gbit/s), and `--ignore-receive-limit` on `bench`/`server`
-  (`SenderConfig::honor_receive_limit`) for a sender that ignores the client's limit and
-  overload reports. The bench report then shows `client overloaded: ...`;
+* An overloadable client where the sender is the slower side (Windows, and Linux with
+  256-symbol blocks): `--client-cost 3.5us` (busy wait per stored symbol on the emulated
+  delivery thread, `Impairment::client_cost`; ~2.3 Gbit/s on Windows) with `--fixed-rate`
+  (a fixed rate ignores the client). The bench report then shows `client overloaded: ...`;
   `overloaded_client_completes_against_a_sender_that_ignores_it` (end-to-end) covers it.
 * `tests/decode_order.rs` (ignored; run with `--release ... -- --ignored --nocapture`) compares
   decoding cost and failure rate for consecutive vs permuted repair ESIs.
@@ -284,7 +305,10 @@ Interleaved comparisons (configurations alternated run by run), 256 MiB `random:
 warm transfers for goodput. Single runs vary by about ±10%, so goodput differences below that
 are noise; tail misses and "beyond K" are robust. Details and more scenarios: `doc/design.md`
 ("Waste and waiting investigation", "Tail misses versus overhead"). A *tail miss* is a transfer
-in which a block sent in the last round trip needed a top-up (one extra round trip).
+in which a block sent in the last round trip needed a top-up (one extra round trip). The
+tables below were measured with 1024-symbol blocks (the default until the block-size change);
+budgets and tail margins have not been re-tuned for 256 symbols, which spend more symbols
+beyond K at high loss (design.md, "Block size and the cache").
 
 Tail miss target (`--tail-miss-probability`), 100 ms RTT, independent loss, 24 transfers each:
 
@@ -346,7 +370,13 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   case (~3.5 Gbit/s). The tail costs one RTT inherently (completion confirmation) and a second
   one only when a tail block falls short (`tail_miss_probability`); see `doc/design.md`, "Waste
   and waiting investigation". Idea: window sized from the bandwidth-delay product instead of a
-  fixed 128.
+  fixed number of blocks (512, which also has to be scaled by hand with `--block-symbols`).
+  These figures predate the 256-symbol default, which raised goodput by 29–44% in the matrix.
+* Waste with 256-symbol blocks at high loss: 6.1% symbols beyond K at 10% loss and 100 ms RTT
+  (1.5% with 1024 symbols). Budgets, top-ups and tail margins were tuned at 1024 symbols;
+  smaller blocks have more relative loss variance per block. Re-tune them (judge by "beyond
+  K" over the matrix), and re-check the overload protection on Linux with a slowed client
+  (`--client-cost`): at 256 symbols that machine's sender can no longer outrun the client.
 * Rate control: delay-based congestion signal, ECN, fairness tests with competing flows (the
   emulator's `--link-rate`/`--queue-limit` bottleneck is a starting point).
 * Burst loss of ~1 ms costs about 1.5% extra symbols with high variance. Explained (not a

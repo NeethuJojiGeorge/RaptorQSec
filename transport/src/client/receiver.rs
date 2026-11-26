@@ -39,14 +39,11 @@ const EARLY_PACKET_LIFETIME: Duration = Duration::from_secs(5);
 const FINISHED_TRANSFERS: usize = 64;
 
 /// Overload protection. A client whose receive buffer overflows loses symbols of most blocks in
-/// flight; each such block then needs a full RaptorQ decode instead of none (all source symbols
-/// arrived), and the client gets slower: on Linux, in transfers whose buffer overflowed, each
-/// datagram cost the emulated delivery thread 2.0–4.3 µs instead of 1.4–2.0 (why is not
-/// established), and a client that took 5.0–5.3 Gbit/s fell to 3.0–3.9.
-/// So the client announces the rate it can take (`receive_limit_bps` in `SessionStats`), from
-/// its measured processing speed, and protects itself where a sender does not follow it
-/// (`overload_drops`): it must not depend on the sender slowing down, nor on its reports
-/// arriving.
+/// flight, and each such block then needs a full RaptorQ decode instead of none (all source
+/// symbols arrived). So the client chooses what to drop before the buffer does, on its own: a
+/// sender learns of it only a round trip later (or never, if it ignores the client), and many
+/// packets arrive meanwhile. It reports the drops (`SessionStats::overload_drops`) but asks
+/// nothing of the sender.
 ///
 /// The thresholds are shares of the receive buffer's capacity in time (its size over the
 /// processing speed: how long the newest datagram of a full buffer would wait). Above half of
@@ -71,18 +68,16 @@ const STALE_FILL: f64 = 0.9;
 /// source symbols decodes without failing and keeps none.
 const MAX_PENDING_SYMBOLS: usize = 8;
 
-/// The client's processing speed: bytes processed per second of busy time on its receive (or
-/// emulated delivery) thread, over `SPEED_WINDOW`. It is measured all the time, since load and
-/// CPU speed change, and without overloading the client: a thread busy 80% of the time at
-/// 4 Gbit/s can take about 5. The announced limit is a share of it (`limit_bps`). The first
-/// version learned the capacity only by falling behind, raising the limit until the backlog
-/// grew and cutting it then; on Linux that overshoot itself started the slowdown described
-/// above.
+/// The client's processing speed, from which the overload thresholds follow: bytes of stored
+/// symbols per second of busy time on its receive (or emulated delivery) thread, over
+/// `SPEED_WINDOW`. It is measured all the time, since load and CPU speed change, and without
+/// overloading the client: a thread busy 80% of the time at 4 Gbit/s can take about 5.
 ///
-/// Discarded datagrams cost busy time but count no bytes, so a client that discards measures
-/// itself slower and asks for less until it stops discarding. A stall (the thread descheduled,
-/// a lock held by a coding thread) counts as busy time too, but only for its share of the
-/// window.
+/// Only stored symbols count: datagrams that cost little (late ones of finished transfers,
+/// surplus symbols, discarded ones) made the speed look up to twice as high at transfer
+/// boundaries, and the thresholds correspondingly too low. They still count as busy time, which
+/// can only make the thresholds later. A stall (the thread descheduled, a lock held by a coding
+/// thread) counts as busy time too, but only for its share of the window.
 struct SpeedMeter {
     last_processed: u64,
     last_busy_ns: u64,
@@ -92,9 +87,6 @@ struct SpeedMeter {
     speed: f64,
 }
 
-/// Share of the processing speed the announced limit allows: room for bursts, and for the
-/// client getting slower before its next report arrives.
-const LIMIT_HEADROOM: f64 = 0.95;
 /// Window of the speed measurement: long enough that a few milliseconds of stall do not
 /// halve it, short enough that a client that got slower is followed within a few reports.
 const SPEED_WINDOW: Duration = Duration::from_millis(50);
@@ -140,11 +132,6 @@ impl SpeedMeter {
             self.speed = bytes as f64 * 1e9 / busy as f64;
         }
         self.speed
-    }
-
-    /// The rate the client announces it can take, bits/s (0: none yet).
-    fn limit_bps(&self) -> u64 {
-        (LIMIT_HEADROOM * self.speed * 8.0) as u64
     }
 }
 
@@ -199,7 +186,7 @@ pub struct RxShared {
     /// Data packets discarded unprocessed because the client was overloaded (stale, or
     /// symbols of new blocks it did not start).
     overload_drops: AtomicU64,
-    /// Bytes of the packets processed (not discarded for overload), for the speed meter.
+    /// Bytes of the datagrams whose symbol was stored, for the speed meter.
     processed_bytes: AtomicU64,
     /// Nanoseconds the receive (or emulated delivery) thread was busy, for the speed meter.
     busy_ns: Arc<AtomicU64>,
@@ -267,9 +254,9 @@ impl RxShared {
         }
     }
 
-    /// Measures the processing speed, derives the overload thresholds from it, logs the load
-    /// now and then, and returns the limit to announce (bits/s, 0: none yet).
-    fn update_load(&self, now: Instant) -> u64 {
+    /// Measures the processing speed, derives the overload thresholds from it, and logs the
+    /// load now and then.
+    fn update_load(&self, now: Instant) {
         let processed = self.processed_bytes.load(Ordering::Relaxed);
         let busy = self.busy_ns.load(Ordering::Relaxed);
         let mut load = self.load.lock().unwrap();
@@ -282,7 +269,6 @@ impl RxShared {
             self.stale_backlog_us
                 .store((STALE_FILL * capacity_us) as u64, Ordering::Relaxed);
         }
-        let limit = load.meter.limit_bps();
         let elapsed = now.saturating_duration_since(load.log_at);
         if elapsed >= LOAD_LOG_INTERVAL {
             let drops = self.overload_drops();
@@ -302,7 +288,6 @@ impl RxShared {
                         / elapsed.as_secs_f64()
                         / 1e6) as u64,
                     speed_mbps = (speed * 8.0 / 1e6) as u64,
-                    limit_mbps = limit / 1_000_000,
                     max_backlog_ms = format_args!(
                         "{:.1}",
                         self.max_backlog_us.swap(0, Ordering::Relaxed) as f64 / 1e3
@@ -320,7 +305,6 @@ impl RxShared {
             load.log_processed = processed;
             load.log_drops = drops;
         }
-        limit
     }
 
     /// Data packets discarded unprocessed because the client was overloaded, so far.
@@ -351,7 +335,7 @@ impl RxShared {
         self.reorder_recent
             .store(recent - recent / 50, Ordering::Relaxed);
         let (settled_pn, settled_packets) = *self.settled.lock().unwrap();
-        let receive_limit_bps = self.update_load(Instant::now());
+        self.update_load(Instant::now());
         SessionStats {
             settled_pn,
             settled_packets,
@@ -360,7 +344,6 @@ impl RxShared {
             bytes: self.bytes.load(Ordering::Relaxed),
             timestamp_us: self.start.elapsed().as_micros() as u64,
             reorder_distance: self.reorder_distance.swap(0, Ordering::Relaxed),
-            receive_limit_bps,
             overload_drops: self.overload_drops(),
         }
     }
@@ -559,8 +542,8 @@ impl RxLoop {
             SymbolFate::Refused => {
                 shared.overload_drops.fetch_add(1, Ordering::Relaxed);
             }
-            SymbolFate::Stored | SymbolFate::Unused => {
-                if fate == SymbolFate::Stored && !self.client_cost.is_zero() {
+            SymbolFate::Stored => {
+                if !self.client_cost.is_zero() {
                     let until = Instant::now() + self.client_cost;
                     while Instant::now() < until {
                         std::hint::spin_loop();
@@ -570,6 +553,7 @@ impl RxLoop {
                     .processed_bytes
                     .fetch_add(datagram_len, Ordering::Relaxed);
             }
+            SymbolFate::Unused => {}
         }
         // Statistics are updated after delivery, so a feedback snapshot taken after reading
         // `highest_pn` reflects every packet up to it.
@@ -819,7 +803,7 @@ async fn receive_loop(
 }
 
 /// Default of `ClientConfig::max_active_bytes`: about four times the sender's default window
-/// (128 blocks of ~1.4 MB) of blocks being collected or decoded.
+/// (512 blocks of ~350 KB) of blocks being collected or decoded.
 pub const DEFAULT_MAX_ACTIVE_BYTES: u64 = 768 << 20;
 
 /// Bytes of the blocks being collected or decoded, across the transfers of a client, against
@@ -1760,15 +1744,15 @@ mod tests {
     fn speed_meter_measures_capacity_without_overload_and_follows_changes() {
         let mut meter = SpeedMeter::new();
         let mut step = speed_steps();
-        assert_eq!(meter.limit_bps(), 0);
         let close = |speed: f64, expected: f64| (speed - expected).abs() < 0.01 * expected;
+        // Not measured yet.
+        assert_eq!(step(&mut meter, 0.0, 0.0), 0.0);
         // 1 Gbit/s with the thread busy a quarter of the time: it can take 4.
         let mut speed = 0.0;
         for _ in 0..6 {
             speed = step(&mut meter, 1e9, 0.25);
         }
         assert!(close(speed, 4e9), "{speed}");
-        assert!(close(meter.limit_bps() as f64, LIMIT_HEADROOM * 4e9));
         // Slower (other load, or decoding going on): followed within one window.
         for _ in 0..6 {
             speed = step(&mut meter, 1e9, 0.5);
@@ -1799,7 +1783,6 @@ mod tests {
         // An interval in which every datagram was discarded (busy, nothing processed).
         let speed = step(&mut meter, 0.0, 1.0);
         assert!(speed > 0.7 * 4e9, "{speed}");
-        assert!(meter.limit_bps() > 0);
     }
 
     #[test]
@@ -1807,14 +1790,13 @@ mod tests {
         let (bind_acks, _bind_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = RxShared::new(1, bind_acks, 16, DEFAULT_MAX_ACTIVE_BYTES);
         shared.buffer_bytes.store(10_000_000, Ordering::Relaxed);
-        // Not measured yet: no limit, no thresholds.
-        assert_eq!(shared.update_load(Instant::now()), 0);
+        // Not measured yet: no thresholds (the buffer itself bounds the backlog).
+        shared.update_load(Instant::now());
         assert_eq!(shared.refuse_backlog_us.load(Ordering::Relaxed), u64::MAX);
-        // 10 MB processed in 10 ms of busy time: 1 GB/s, so the 10 MB buffer holds 10 ms.
+        // 10 MB stored in 10 ms of busy time: 1 GB/s, so the 10 MB buffer holds 10 ms.
         shared.processed_bytes.store(10_000_000, Ordering::Relaxed);
         shared.busy_ns.store(10_000_000, Ordering::Relaxed);
-        let limit = shared.update_load(Instant::now());
-        assert_eq!(limit, (LIMIT_HEADROOM * 8e9) as u64);
+        shared.update_load(Instant::now());
         assert_eq!(shared.refuse_backlog_us.load(Ordering::Relaxed), 5_000);
         assert_eq!(shared.stale_backlog_us.load(Ordering::Relaxed), 9_000);
     }

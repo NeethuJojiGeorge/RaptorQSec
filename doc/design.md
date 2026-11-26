@@ -54,8 +54,15 @@
 
 ## Sender: window, scheduling, budgets
 
-**Window and encoders.** Per transfer up to `window_blocks` (default 128) blocks are in flight:
-sent or being sent, and not yet reported decoded. New blocks also start at most two windows
+**Block size.** By default a block has at most 256 source symbols (~350 KB at the default
+symbol size; `DEFAULT_BLOCK_SYMBOLS`, the server's `--block-symbols`, which a client may only
+lower). Up to 1024 symbols were the default until concurrent encoding and decoding of such
+blocks turned out to push the packet threads' data out of the CPU cache ("Block size and the
+cache" under Performance).
+
+**Window and encoders.** Per transfer up to `window_blocks` (default 512, ~177 MB at the
+default block size; it counts blocks, so it has to scale with the block size) blocks are in
+flight: sent or being sent, and not yet reported decoded. New blocks also start at most two windows
 past the receiver's oldest incomplete block (its completed prefix), which bounds what a
 receiver verifying a SHA-256 in order has to hold (see "Receiver"). A block is either *sendable* (budget left,
 holds an encoder), *waiting* for feedback after its budget is spent, or *rebuilding* its
@@ -198,7 +205,7 @@ fails. This keeps the receive thread from blocking on Gaussian elimination.
 
 Memory on the client:
 
-* **Blocks in progress** (collected or decoding, ~1.4 MB each at the defaults) draw on a
+* **Blocks in progress** (collected or decoding, ~350 KB each at the defaults) draw on a
   budget shared by all fetches of a client (`ClientConfig::max_active_bytes`, default
   768 MiB, about four times what a server with the default window keeps in flight). Symbols
   of a new block beyond it are dropped like lost packets (the sender tops the block up),
@@ -228,12 +235,11 @@ packet up to `highest_pn` (the sender relies on this for top-ups).
 
 ### Overload protection
 
-A client whose receive buffer overflows loses symbols of most blocks in flight. Each such
-block then needs a full RaptorQ decode instead of none, and the decoding takes CPU from the
-receive path, so the client gets slower the more it drops (Linux: 5.0–5.3 Gbit/s without
-drops, 3.0–3.9 with; "Overloading the receiver costs throughput" under rate control). So the
-client chooses what to drop before the buffer does, and tells the sender, without relying on
-the sender listening or on its reports arriving:
+A client whose receive buffer overflows loses symbols of most blocks in flight, and each such
+block then needs a full RaptorQ decode instead of none. So the client chooses what to drop
+before the buffer does, on its own: a sender learns of it only a round trip later (at 200 ms
+and 5 Gbit/s, ~125 MB arrive meanwhile), or never if it ignores the client. The client reports
+its drops (`SessionStats::overload_drops`) but asks nothing of the sender.
 
 * **Backlog**: how long the datagram being handled waited in the receive buffer. Emulated
   path: the delay line knows (time since the datagram's delivery time). Real path on Linux:
@@ -245,86 +251,75 @@ the sender listening or on its reports arriving:
   (Windows, sender-limited at ~2.6 Gbit/s: 82 symbols refused in 6 transfers of 256 MiB with
   refusal at 2 ms, none at 5 ms). A receive call that had to wait for its first datagram
   has no backlog: counting that wait (the gap between transfers) as backlog discarded each
-  transfer's first datagram as stale and cut the limit to almost nothing, halving goodput.
-* **Refusal** above 5 ms (`REFUSE_BACKLOG`): no new block starts. Symbols of blocks not
-  started are discarded after decryption (`BlockSlot::Refused`), so the blocks in progress
-  keep all theirs. A refused block starts with the first symbol that arrives while the backlog
-  is below 5 ms again; the sender tops it up like a block that lost packets. Refusal is for a
-  sender that does not slow down; the limit below warns one that does at 2 ms already. Normal
-  delivery stays below both (±5 ms emulated jitter at 1.5 Gbit/s: nothing refused).
-* **Stale discard** above 10 ms (`STALE_BACKLOG`): datagrams are discarded before decryption,
-  which is cheap enough to catch up. It bounds the backlog (an 8 MiB buffer holds 13 ms at
-  5 Gbit/s). The datagram is unauthenticated, so the replay window and `highest_pn` stay
-  untouched.
+  transfer's first datagram as stale and halved plain-loopback goodput.
+* **Processing speed** (`SpeedMeter`): bytes of stored symbols per second of busy time on the
+  receive (or emulated delivery) thread, over 50 ms. Busy time comes from the delay line
+  (`ReceiveBuffer::busy_ns`: its schedule and delivery phases) or from the receive loop (time
+  not spent waiting for data). It is measured all the time, without overloading the client: a
+  thread busy 80% of the time at 4 Gbit/s can take about 5. Only stored symbols count:
+  counting every datagram made cheap ones (late datagrams of finished transfers, surplus
+  symbols) inflate it up to twice at transfer boundaries.
+* **Thresholds** are shares of the receive buffer's capacity in time: its size over the
+  processing speed, how long the newest datagram of a full buffer would wait. None apply until
+  the speed is measured. Fixed thresholds (refusal at 5 ms, stale at 10 ms) fired on stalls
+  that the buffer absorbs (8 MiB hold 33 ms at 2 Gbit/s): in the Linux matrix at 100 ms RTT
+  and 2% loss the client discarded 2.8% of the packets at ~2 Gbit/s (overhead 19%), against
+  1.1% buffer drops without any protection; with shares of the buffer, observed loss was the
+  configured 2% (1.98%) and overhead 2.8%.
+* **Refusal** above half of the buffer's capacity (`REFUSE_FILL`): no new block starts.
+  Symbols of blocks not started are discarded after decryption (`BlockSlot::Refused`), so the
+  blocks in progress keep all theirs. A refused block starts with the first symbol that
+  arrives below the threshold again; the sender tops it up like a block that lost packets.
+  Normal delivery stays below it (±5 ms emulated jitter at 1.5 Gbit/s: nothing refused).
+* **Stale discard** above 90% of the buffer's capacity (`STALE_FILL`): datagrams are discarded
+  before decryption, which is cheap enough to catch up, just before the buffer would drop new
+  arrivals itself. The datagram is unauthenticated, so the replay window and `highest_pn`
+  stay untouched.
 * **Surplus symbols**: once a block has K symbols it is being decoded; further symbols are
   discarded if those K were all source symbols (that attempt cannot fail), otherwise up to 8
   are kept for a follow-up attempt (`MAX_PENDING_SYMBOLS`).
 * Discarded datagrams count as received (`packets`, `bytes` and the settled counters, so the
   sender's loss measurement sees the path alone) and as `SessionStats::overload_drops`.
-* **Receive limit** (`ReceiveLimiter`, `SessionStats::receive_limit_bps`): while the backlog
-  exceeds 2 ms (`BEHIND_BACKLOG`), 0.9 × the highest rate processed in the last 100 ms,
-  behind or not (every processed rate is at most the capacity; a single interval's rate is
-  low after a stall, or zero when everything in it was discarded, which would have set the
-  first version's limit to 1 bit/s); while every datagram waited at
-  most 1 ms, +2% per 10 ms; in between it holds; lifted after 500 ms without falling behind
-  with arrivals below half of it. Load and CPU speed change, so it is measured all the time.
-  The sender caps its pacing at it (`update_rate_cap`: the minimum of the client's
-  `max_rate` and the newest limit by `timestamp_us`), and growing `overload_drops` end the
-  controller's sender-limited mode (`RateController::on_receiver_overload`), whose 1.25×
-  pacing would otherwise keep overrunning the client. `--ignore-receive-limit`
-  (`SenderConfig::honor_receive_limit = false`) makes a sender ignore both, for testing.
+  Growing `overload_drops` end the sender's sender-limited mode
+  (`RateController::on_receiver_overload`), whose 1.25× pacing assumes the sender's own CPU
+  is the limit; that is all a sender does with them.
 
-Tried and dropped (Windows testbed below):
-
-* Refusal at 2 ms, together with the limit: an adaptive sender's probes pass 2 ms routinely,
-  and the buffer absorbs them. Refusing then turned away 1,300–3,300 symbols per warm
-  transfer for nothing (each refused block then needs a decode and top-ups), and in one
-  series warm goodput fell to 2.15–2.30 against 2.30–2.34 unprotected. Refusing at 5 ms
-  removed that (below). Against a sender that ignores the client, 5 ms lets about twice as
-  many datagrams go stale (~19,000 against ~10,000 per 256 MiB at 4 Gbit/s), with the same
-  goodput and fewer extra symbols.
-* Pausing the newest block in progress above 5 ms, with refusal at 2 ms (the paused block's
-  symbols discarded until the backlog is below 2 ms again): the stale discards nearly
-  vanished, but blocks decoded from their source symbols alone did not get more common, and
-  goodput did not change.
-
-Against a sender that ignores it, the client still loses throughput: nearly every block loses
-symbols, to the refusal itself or to the stale bound (1–18 of 194 blocks per transfer decoded
-from source symbols alone at 4–8 Gbit/s, against 194 at 2.5), each needs a full decode, and
-refused blocks are repaired with extra symbols (the sender's overhead is 41–67%). Keeping
+The protection limits the damage; it cannot make overload free. Against a sender that keeps
+sending faster, nearly every block loses symbols (to the refusal itself or to the stale
+bound) and needs a full decode, and refused blocks are repaired with extra symbols. Keeping
 blocks whole would need admission by rate (start about capacity/arrival rate of the new
-blocks, never pause a started one). A sender that follows the limit avoids all of it.
+blocks, never pause a started one). What collapsed the Linux client under overload was not
+the overload as such but the cache footprint of 1024-symbol blocks ("Block size and the
+cache" under Performance): with the default 256-symbol blocks, a sender at a fixed 6–10 Gbit/s
+no longer overloads that client at all (4.7–7.7 Gbit/s, nothing discarded).
 
-Windows testbed: `--client-cost` busy-waits on the emulated client's delivery thread for each
-symbol it stores (discarded ones cost nothing extra, as they cost a real client little),
-since there the sender is otherwise the slower side. With 3.5 µs the client takes about
-2.3–2.4 Gbit/s (warm transfers reach 2.37–2.39; a fixed 2.5 Gbit/s on the wire gives
-2.25–2.27 of goodput with nothing discarded). The unprotected build has all four mechanisms
-disabled (thresholds at an hour, so it never announces a limit; every surplus symbol kept)
-and is otherwise the same code. 50 ms RTT, unprotected data channel, 256 MiB, 2 sessions of
-3 transfers per cell, interleaved; goodput in Gbit/s, overhead = packets sent per source
-symbol − 1; adaptive: warm transfers only:
+Testing it needs a client slower than the sender: `--client-cost` busy-waits on the emulated
+client's delivery thread for each symbol it stores (discarded ones cost nothing extra, as they
+cost a real client little); with 3.5 µs on Windows the client takes ~2.3 Gbit/s. A fixed rate
+(`--fixed-rate`) ignores the client.
 
-| Sender | Unprotected client: goodput / overhead | Protected client: goodput / overhead |
-|---|---|---|
-| adaptive | 2.29–2.36 / 2.7–4.7% | 2.34–2.37 / 0.2–1.7% |
-| fixed 4 Gbit/s, ignoring the client | 2.02–2.14 / 40–48% | 2.09–2.12 / 41–49% |
-| fixed 8 Gbit/s, ignoring the client | 1.92–2.08 / 52–70% | 1.95–2.10 / 46–67% |
-| fixed 4 Gbit/s, following the limit | (no limit: as ignoring) | 2.24–2.39 / 0.7–4.6% |
-| fixed 8 Gbit/s, following the limit | (no limit: as ignoring) | 2.30–2.38 / 0.3–9.9% |
+Tried and dropped:
 
-* A sender that follows the limit gets the client's capacity at any fixed rate (13–16% more
-  on average than without the protection), discarding 500–20,000 packets per transfer (most
-  in the first transfer, before the first limit) instead of 61,000–125,000. With the limit
-  taken from the latest rate alone (smoothed) instead of the window's maximum, it got
-  2.23–2.33.
-* Adaptive: slightly more goodput and less waste. The unprotected client's buffer drops look
-  like random loss to the sender (loss estimate up to 2.2%), which compensates them with
-  repair symbols the client then has to receive.
-* Against a sender that ignores it, no measurable gain here, nor a loss. This testbed does
-  not reproduce the Linux collapse: the emulated buffer's drops cost the delivery thread
-  nothing, and decoding runs on otherwise idle cores. Whether the protection keeps a Linux
-  client from collapsing remains to be measured there.
+* **An announced rate limit** (control protocol 4, `SessionStats::receive_limit_bps`,
+  removed in 5). The client first learned its capacity by falling behind (raising the limit
+  while it kept up, cutting it to 0.9× of the rate processed when the backlog passed 2 ms),
+  later from the processing speed above. On the Windows testbed a fixed-rate sender that
+  followed it got the client's capacity (2.24–2.39 Gbit/s against 1.92–2.14 without), but it
+  depends on a sender that listens and reacts a round trip late, and on Linux it did not
+  prevent the collapse: at a fixed 7–10 Gbit/s, 7 of 9 transfers following the limit fell to
+  2.97–3.67 Gbit/s, against 8 of 9 ignoring it (2.88–4.08).
+* **Refusal at 2 ms**, together with the limit: an adaptive sender's probes pass 2 ms
+  routinely, and the buffer absorbs them. Refusing then turned away 1,300–3,300 symbols per
+  warm transfer for nothing, and in one series warm goodput fell to 2.15–2.30 against
+  2.30–2.34 unprotected.
+* **Pausing the newest block in progress** when far behind (its symbols discarded until the
+  backlog fell again): the stale discards nearly vanished, but blocks decoded from their
+  source symbols alone did not get more common, and goodput did not change.
+* On the Windows testbed (fixed thresholds at the time), the protection made no measurable
+  difference against a sender at a fixed 4–8 Gbit/s ignoring the client (1.95–2.12 against
+  1.92–2.14 Gbit/s), and under an adaptive sender it cut the overhead from 2.7–4.7% to
+  0.2–1.7% at the same goodput: the unprotected client's buffer drops look like random loss to
+  the sender, which compensates them with repair symbols.
 
 ## Rate control (`rate.rs`)
 
@@ -423,9 +418,11 @@ symbol − 1; adaptive: warm transfers only:
     trips, not in CPU: a block whose source symbols all arrive needs no decoding
     (`raptorq` returns them directly), a single missing one needs a full RaptorQ decode
     (~3.5 ms per 1.4 MB block, ~0.7 s of CPU per 256 MiB), and the sender adds repair symbols
-    (loss compensation, top-ups). When the receiver's CPU is the limit, its drops make it
-    slower, which makes it drop more. Linux, fixed rate (`--fixed-rate`), unprotected
-    variant, 50 ms RTT, 2 runs × 3 transfers per rate:
+    (loss compensation, top-ups). When the receiver is the limit, its drops make it slower,
+    which makes it drop more. Linux, fixed rate (`--fixed-rate`), unprotected variant, 50 ms
+    RTT, 2 runs × 3 transfers per rate, with 1024-symbol blocks (the default then; the slowdown
+    came from their cache footprint, not from the decoding's CPU time, and 256-symbol blocks
+    remove it: "Block size and the cache" under Performance):
 
     | Fixed rate | Transfers without drops | Transfers with drops |
     |---|---|---|
@@ -538,6 +535,66 @@ Release build, Windows, loopback, AES-256-GCM, 1400-byte UDP payloads (T = 1352)
 All blocks decoded on the first attempt. Throughput on loopback is bounded by a single sender
 thread and a single receive thread (per-datagram receive on Windows, where quinn-udp does not
 batch receives); see AGENTS.md for scaling ideas.
+
+### Block size and the cache
+
+With 1024-symbol blocks, a client at its limit on Linux (i7-10700K: 8 cores, 16 threads,
+16 MB L3) collapsed from ~5.3 to ~3 Gbit/s once it started discarding, and in the protection
+benchmark the unprotected variant was the slowest (−10% against full protection, bimodal).
+Both came from the same cause: the packet threads (the sender thread, the client's receive or
+delivery thread) got slower per packet whenever several blocks were being encoded or decoded
+at the same time, because those jobs pushed the packet threads' data out of the cache. The
+measurements that located it (Linux, unprotected data channel, 50 ms RTT, 256 MiB, 3
+transfers per run; `transport::netem=debug` reports the delivery thread's busy time, and on
+Linux its CPU time, context switches and page faults; the sender's per-transfer statistics
+report the same for its thread):
+
+| Step | Finding |
+|---|---|
+| Coding threads, fixed 3 Gbit/s, 2% loss (every block decodes, no overload) | Delivery thread's own work per datagram (medians per transfer): 0.86–1.03 µs with 1 coding thread, 1.03–1.06 with 2, 1.10–1.14 with 3, 1.21–1.48 with 4, 1.31–2.24 with 7. Without loss 0.82–0.89 µs with 1 or 7: decoding as such costs the delivery thread nothing |
+| Overload by coding threads (fixed 7–10 Gbit/s, 1024 symbols) | 3 threads: 4.78–5.93 Gbit/s; 7 (the default): 3.09–4.92. Matrix: 3 threads faster in every scenario not limited by a bottleneck (+14 to +31%), including lossless loopback, so fewer threads did not slow encoding |
+| CPU | ≤ 24% of the machine in use: no CPU saturation |
+| Waiting | Thread CPU time equal to busy time (ratio 0.99–1.07 for the sender, ~1.04 for the delivery thread under overload), almost no preemption: the threads compute slower, they do not wait. With 7 coding threads the sender needed 13–50% more CPU per packet for the same work |
+| Allocator | glibc tunables that stop arena trimming and memory maps (`GLIBC_TUNABLES`): no change; TLB shootdowns only ~1,000/s |
+| Core sharing | Sender, reader and delivery threads pinned to cores of their own (siblings idle), everything else elsewhere: no better, the sender even slower (2.5–2.8 against 1.9–2.2 µs per packet) |
+| Coding work by block size (single thread, Windows laptop: algorithmic, not machine-specific) | RaptorQ setup plus decoding with 2% loss: 3,920 / 3,948 / 4,108 µs per MB for 256 / 512 / 1024 symbols: the same work per byte within 5% |
+| Block size, 7 coding threads | Sender CPU per packet at 3 Gbit/s with 2% loss: 1.86–2.24 µs (1024), 1.43–1.57 (512), 1.36–1.37 (256). Fixed 10 Gbit/s: 3.63–5.13 Gbit/s (1024), 4.48–6.03 (512), 5.40–5.45 with nothing discarded (256). Halving the interleave at 1024 symbols helped at 3 Gbit/s only |
+| Hardware counters (`perf stat`, fixed 10 Gbit/s) | 7 threads, 1024 symbols: 0.63 instructions per cycle, 312 M cache misses; 3 threads: 0.86, 205 M; 7 threads, 256 symbols: 1.02, 111 M |
+
+Each block being encoded or decoded works through all of its symbols plus intermediate ones,
+1.5–3 MB at 1024 symbols. The sender reads from the encoders of 8 interleaved blocks (~11 MB)
+and the client writes into a similar number of decoders: at 1024 symbols the packet threads'
+data alone exceeds the 16 MB L3, and every concurrent job adds to it. At 256 symbols all of it
+shrinks fourfold. Fewer coding threads helped for the same reason (fewer jobs at once), but
+limiting threads would cap encoding on machines where it is the limit; the block size does
+not change the work per byte. The hardware counters cover the whole process, and the slow
+configuration also had more work (collapsed transfers), so they are consistent with this
+explanation rather than proof of it on their own.
+
+Matrix with the window scaled to the same bytes in flight (`--block-symbols 1024 --window
+128`, `512 --window 256`, `256 --window 512`), goodput in Gbit/s:
+
+| Scenario | 1024 | 512 | 256 | Symbols beyond K (1024 / 512 / 256) |
+|---|---|---|---|---|
+| loopback | 5.00 | 5.90 | 6.69 | 0 |
+| rtt50 | 3.72 | 4.39 | 4.79 | 0 |
+| rtt100-loss2 | 2.25 | 2.77 | 3.23 | 3.9 / 2.4 / 2.0% |
+| rtt100-loss10 | 2.09 | 2.37 | 3.00 | 1.5 / 2.6 / 6.1% |
+| rtt50-burst1ms | 2.86 | 3.44 | 3.69 | 3.7 / 4.6 / 4.9% |
+| rtt50-cjit-loss2 | 2.61 | 3.15 | 3.61 | 0.7 / 2.0 / 1.4% |
+| rtt50-jit5-loss2 | 2.32 | 2.80 | 3.29 | 0.7 / 0.8 / 1.3% |
+| bottleneck scenarios | 0.87–1.71 | same | same | similar |
+
+The protection benchmark at 50 ms RTT with 256 symbols: full protection 5.11 Gbit/s (4.44 at
+1024), AEAD only 5.15, permutation only 5.39, none 5.41 (sd 0.06; it was 3.98 and bimodal).
+At a fixed 6–10 Gbit/s the 256-symbol client was not overloaded at all (4.7–7.7 Gbit/s, every
+block decoded from its source symbols alone): the sender is the limit again.
+
+256 symbols became the default (window 512). The cost is in extra symbols at high loss (6.1%
+beyond K at 10% loss against 1.5%, overhead 17.9% against 12.7%): small blocks give per-block
+budgets and tail margins more relative variance to cover. That is a candidate for tuning
+(budgets and tail margins were tuned at 1024 symbols); the tables in the sections below were
+measured with 1024-symbol blocks unless they say otherwise.
 
 ### Cost of the data-channel protection
 
@@ -1210,8 +1267,8 @@ A non-interleaved matrix run had shown all scenarios 5–12% lower, which was ma
   directions, an emulated bottleneck, burst loss with correlated jitter, encoder eviction and
   rebuild under loss (tiny encoder budget), the pre-feedback pause (limit lowered to 50
   packets on the server, and separately advertised as 50 by the client), and an overloaded
-  client (`client_cost` 40 µs, ~0.3 Gbit/s) against a sender at a fixed 400 Mbit/s that
-  ignores its limit and overload reports. These were checked by
+  client (`client_cost` 40 µs, ~0.3 Gbit/s, 1 MiB buffer) against a sender at a fixed
+  400 Mbit/s. These were checked by
   mutation: injecting a panic into the rebuild and resume paths makes them fail, and the
   client-advertised variant passes again when the server ignores `early_packets`.
 * Outage tests switch the emulator's `Link::set_blackout` once data flows: an uplink outage

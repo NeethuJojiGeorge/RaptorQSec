@@ -90,7 +90,8 @@ struct SenderTuning {
     #[arg(long, default_value_t = DEFAULT_BLOCK_SYMBOLS)]
     block_symbols: u32,
     /// Blocks per transfer in flight (sent, not yet reported decoded); should cover the
-    /// bandwidth-delay product. Cheap: waiting blocks need no encoder.
+    /// bandwidth-delay product, so scale it with --block-symbols. Cheap: waiting blocks need
+    /// no encoder.
     #[arg(long, default_value_t = SenderConfig::default().window_blocks)]
     window: usize,
     /// Block encoders held in memory per session (each ≈ 2 × block symbols × symbol size).
@@ -141,10 +142,6 @@ struct SenderTuning {
     /// Disable UDP segmentation offload (GSO/USO).
     #[arg(long)]
     no_gso: bool,
-    /// Ignore the client's announced rate limit and overload reports, as a sender whose
-    /// reports get lost would (testing aid: the client must then protect itself alone).
-    #[arg(long)]
-    ignore_receive_limit: bool,
 }
 
 impl SenderTuning {
@@ -185,7 +182,6 @@ impl SenderTuning {
         config.sender.tail_max_margin = self.tail_max_margin;
         config.sender.feedback_timeout = self.feedback_timeout;
         config.sender.prp_rounds = self.prp_rounds;
-        config.sender.honor_receive_limit = !self.ignore_receive_limit;
         config.aead = self.aead.clone();
         config.enable_gso = !self.no_gso;
     }

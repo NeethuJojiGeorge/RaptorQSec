@@ -597,8 +597,7 @@ impl RateController {
 
     /// The receiver discarded packets because it was overloaded: it, not this sender's CPU, is
     /// the limit, so the sender-limited rule (every phase at the probe gain, which the sender
-    /// would not reach) no longer holds. The receiver's announced limit caps the rate
-    /// (`set_cap`).
+    /// would not reach) no longer holds.
     pub fn on_receiver_overload(&mut self) {
         self.sender_limited = false;
     }
