@@ -377,9 +377,13 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   RTT (1.7–5% with 1024 symbols), mostly tail margins (design.md, "Tail margins at 256
   symbols"): the tail was sized from the pacing rate (up to `--max-rate` in sender-limited
   mode) and source bytes, so it covered 37–58% of each transfer. Now sized from the sender's
-  measured speed (`SendSpeed`) and wire bytes per block; to be measured on Linux and in the
-  matrix (tail misses must not rise: `tail_blocks_topped_up`, `idle_tail_ms`). Bulk budgets
-  and top-ups cost ≤ 0.7%; the tail margin per block hits the 10% cap at 10% loss.
+  measured speed (`SendSpeed`) and wire bytes per block (diag21: beyond K −0.4 to −1.7 points
+  in the matrix), and every top-up gets the tail margin once the tail has started
+  (`tail_started`): without that, second top-ups of blocks just before the smaller tail ended
+  after the last packet (half the transfers at 10% loss waited ~50 ms longer, goodput fell).
+  The top-up rule is not yet measured on Linux. Judge tail changes by `idle_tail_ms` (one RTT
+  is inherent) and `tail_top_ups` as well as beyond K. Bulk budgets and top-ups cost ≤ 0.7%;
+  the tail margin per block hits the 10% cap at 10% loss.
 * Overload against a fixed rate (design.md, "Overload"): a client slowed to ~3.5 Gbit/s
   loses ~20% of its goodput against a sender at a fixed 6 Gbit/s with the default 8 MiB
   socket buffer and full 32-message receive batches (2.83 against 3.55 Gbit/s adaptive),
@@ -392,9 +396,12 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   with a shallow buffer, ~5% goodput) and storing symbols into raptorq's decoder on the
   receive thread (store misses: hash-set insert, `on_symbol`, `malloc`; half of that excess
   went with fewer coding threads). Symbols now go into a per-block `SymbolStore` and raptorq
-  sees them only on the coding thread; to be measured. Emulation at 25 ms shows a second,
-  unidentified cause of per-block loss spread. Which defaults depend on the machine:
-  design.md, "Defaults and the machine".
+  sees them only on the coding thread (diag21: 6 Gbit/s 3.16 against 2.98 Gbit/s, per stored
+  symbol 2.90 against 3.23 µs; adaptive 3.62 against 3.56). Left: ~11% (3.16 against 3.62),
+  mostly the cold socket queue (receive call 0.32 against 0.16 µs per datagram); the
+  per-block buffers add minor page faults (~0.5% of the thread; could be recycled).
+  Emulation at 25 ms shows a second, unidentified cause of per-block loss spread. Which
+  defaults depend on the machine: design.md, "Defaults and the machine".
 * Rate control: delay-based congestion signal, ECN, fairness tests with competing flows (the
   emulator's `--link-rate`/`--queue-limit` bottleneck is a starting point).
 * Burst loss of ~1 ms costs about 1.5% extra symbols with high variance. Explained (not a

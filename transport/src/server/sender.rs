@@ -271,6 +271,10 @@ struct TransferState {
     /// scaling it for the measured loss spread (see `tail_budget`).
     tail_sigma: f64,
     tail_spread: f64,
+    /// A block with the tail margin has been installed: the transfer is in its last round trip
+    /// of sending, and top-ups from now on get the tail margin too (a second round for a block
+    /// just before the tail would end after the transfer's last packet).
+    tail_started: bool,
     /// Highest `highest_pn` reported by feedback, and when it last increased.
     highest_seen: u64,
     highest_advanced: Instant,
@@ -806,6 +810,7 @@ impl SessionSender {
                 paused: false,
                 tail_sigma: self.config.tail_budget_sigma,
                 tail_spread: 1.0,
+                tail_started: false,
                 highest_seen: 0,
                 highest_advanced: Instant::now(),
                 last_heard: Instant::now(),
@@ -1010,6 +1015,7 @@ impl SessionSender {
         let tail = transfer.in_tail()
             || u64::from(prepared.block_id) + tail_blocks >= u64::from(transfer.layout.num_blocks);
         transfer.counters.tail_blocks += u32::from(tail);
+        transfer.tail_started |= tail;
         transfer.tail_spread = if self.config.tail_dispersion {
             self.dispersion.factor().sqrt()
         } else {
@@ -1262,6 +1268,7 @@ impl SessionSender {
             }
         }
         let transfer_in_tail = transfer.in_tail();
+        let tail_started = transfer.tail_started;
         let (transfer_tail_sigma, transfer_tail_spread) =
             (transfer.tail_sigma, transfer.tail_spread);
         if top_ups.iter().any(|&(_, _, by_timeout)| by_timeout)
@@ -1273,7 +1280,11 @@ impl SessionSender {
         for (slot, need, by_timeout) in top_ups {
             let block = self.blocks[slot].as_mut().expect("active slot");
             let in_tail = block.tail || transfer_in_tail;
-            let extra = if in_tail {
+            // Once the tail is being sent, a top-up that falls short would need another round
+            // trip that ends after the transfer's last packet (diag21: with the tail sized
+            // from the measured speed, half of the transfers at 10% loss waited ~50 ms longer
+            // at the end, for second top-ups of blocks just before the tail).
+            let extra = if in_tail || tail_started {
                 tail_budget(
                     need,
                     block.source_symbols,

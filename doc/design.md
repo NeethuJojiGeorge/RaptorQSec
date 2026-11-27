@@ -114,7 +114,11 @@ at most the pacing rate), and a block's wire bytes are its loss-compensated budg
 blocks at 100 ms RTT the tail margin on 37–58% of every transfer (Linux: pacing rate 7.5–10
 Gbit/s, the `--max-rate` cap, while the CPU-limited sender achieved ~5.2), against about a
 quarter now, and those margins were most of the symbols beyond K (3.3–5.6% of 4.0–6.1% at 10%
-loss; "Tail margins at 256 symbols" under Performance). The margin σ is chosen so that the
+loss; "Tail margins at 256 symbols" under Performance). Once the first tail block has been
+installed (`tail_started`), every top-up gets the tail margin as well: a bulk block just before
+the tail is topped up while the tail is being sent, and if that top-up (bulk-sized, no margin)
+fell short, its second round ended after the transfer's last packet. The oversized tail had
+hidden this by keeping bulk blocks far from the end. The margin σ is chosen so that the
 probability that *any* tail block falls short is at most `tail_miss_probability` (default
 0.1%): per block `0.1% / tail_blocks`, about σ = 4.1 for 43 tail blocks (normal approximation
 of the binomial loss count), and never below `tail_budget_sigma = 2`.
@@ -373,7 +377,15 @@ the receive call excluded):
   thread appends each symbol's bytes to a buffer reserved when the block starts and its ESI to
   a list; the coding thread builds raptorq's packets when an attempt starts, or assembles a
   block that arrived with all its source symbols directly (one sub-block: the data is the
-  source symbols in ESI order). To be measured on Linux.
+  source symbols in ESI order). Result (diag21, against the previous build, 3 rounds, 6 warm
+  transfers per cell): fixed 6 Gbit/s 3.09–3.22 Gbit/s (mean 3.16) against 2.87–3.11 (2.98),
+  a per stored symbol 2.90 against 3.23 µs; adaptive 3.62 against 3.56, 2.75 against 2.83 µs.
+  Under overload a stored symbol now costs only ~0.15 µs more than unloaded. The per-block
+  buffer (a 346 KB allocation when a block starts) raised the receive thread's minor page
+  faults from ~7 to ~23 per 1,000 datagrams under overload (~6 to ~11 unloaded), ~0.5% of
+  its time by the usual cost of a fault; recycling the buffers would remove that. What is
+  left of the ~11% (3.16 against 3.62) is mostly the cold queue: 0.32 µs per datagram in the
+  receive call against 0.16, for ~1.12 datagrams per stored symbol.
 * With emulation at 25 ms the per-block loss is spread too (standard deviation 0.15–0.19,
   surplus 14%) although the kernel drops nothing there: a second, RTT-dependent cause, not
   identified. The emulator's delivery thread also schedules every arrival, dropped or not
@@ -761,7 +773,22 @@ packets its budget takes (26% more at 10% loss). Both are now measured: the send
 (`SendSpeed`, logged as `send_speed_mbps`) and `K / (1 − p)` packets per block; the sender
 statistics log `tail_blocks` per transfer. Windows spot check (one run each, 100 ms RTT, 10%
 loss, 3 transfers): beyond K 3.6–4.7% → 2.5–2.8%, no tail top-ups in either, sending speed
-3.6–4.0 Gbit/s against a pacing rate of 5.6–5.9. To be measured on Linux and in the matrix.
+3.6–4.0 Gbit/s against a pacing rate of 5.6–5.9.
+
+Linux (diag21, same scenarios, 2 rounds × 4 transfers, against the previous build): the tail
+held 187–206 blocks at 10% loss and 207–226 at 2% (sending speed 4.6–5.2 Gbit/s), and the
+matrix's symbols beyond K fell by 0.4–1.7 points (rtt100-loss10 4.74 / 4.91% → 3.27 / 3.10%,
+rtt100-loss2 2.66 / 2.44 → 1.76 / 1.72, burst1ms 4.96 / 4.99 → 4.09 / 3.59, cjit 1.69 / 1.56
+→ 1.33 / 1.30). Goodput did not rise: at 10% loss 4 of 8 transfers waited 147–163 ms at the
+end instead of ~100 (one round trip, inherent), with top-ups counted in the tail for blocks
+that had been topped up before (second rounds), and matrix rtt100-loss10 fell from 3.00 /
+2.99 to 2.67 / 2.90 Gbit/s, burst1ms from 4.25 / 4.28 to 4.03 / 3.95. Hence the tail margin
+for every top-up once the tail has started (above). Windows spot check with it (4 transfers,
+10% loss): 145–162 tail blocks, end waits 92–101 ms, no tail top-ups, beyond K 2.7–3.0%. To
+be measured on Linux. (Loopback and rtt50, without loss, came out 3% lower with the new build
+in both rounds, 6.69 / 6.62 against 6.89 / 6.92 and 4.77 / 4.92 against 4.88 / 5.12: within
+the spread of the same code across runs, e.g. rtt50 4.86–5.12 in diag19 and diag21, and no
+top-ups happen there.)
 
 ### Defaults and the machine
 
