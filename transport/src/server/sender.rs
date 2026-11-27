@@ -376,40 +376,41 @@ fn tail_block_count(rate_bps: f64, rtt: Duration, block_wire_bytes: f64, interle
     blocks + interleave.max(1) as u64
 }
 
-/// Busy time per sample of [`SendSpeed`].
+/// Minimum busy time between samples of [`SendSpeed`].
 const SEND_SPEED_SLOT: Duration = Duration::from_millis(10);
-/// Samples of [`SendSpeed`] kept: the speed covers the last ~160 ms of busy time.
+/// Samples of [`SendSpeed`] kept: the speed covers at least the last ~160 ms of busy time.
 const SEND_SPEED_SLOTS: usize = 16;
 
-/// The sender's own sending speed: bytes sent per second of the time it spent sending or
-/// waiting for the pacer, over its last [`SEND_SPEED_SLOTS`] samples of [`SEND_SPEED_SLOT`]
-/// each. Time with nothing to send (idle) does not count, so the speed carries over from one
-/// transfer to the next. It equals the pacing rate while the pacer is the limit and is lower
-/// when the sender's CPU is.
+/// The sender's own sending speed: packets sent per second of the time it spent sending or
+/// waiting for the pacer, over its last [`SEND_SPEED_SLOTS`] samples at least
+/// [`SEND_SPEED_SLOT`] of such time apart. Time with nothing to send (idle) does not count, so
+/// the speed carries over from one transfer to the next. It equals the pacing rate while the
+/// pacer is the limit and is lower when the sender's CPU is. Samples are taken when a block's
+/// budget is set ([`SendSpeed::sample`]), from the packet-number counter, so sending a packet
+/// costs nothing extra (an update per packet went with ~5% more sender CPU per packet on
+/// Linux, diag23, by a cause not pinned down).
 struct SendSpeed {
-    /// (bytes, busy time) of completed samples, oldest first.
+    /// (packets sent, busy time) at samples, oldest first.
     samples: VecDeque<(u64, Duration)>,
-    bytes: u64,
+    /// Busy time before the current busy stretch.
     busy: Duration,
     /// Start of the current busy stretch, `None` while idle.
     busy_since: Option<Instant>,
+    /// The latest speed, bits per second.
+    last_bps: Option<f64>,
 }
 
 impl SendSpeed {
     fn new() -> SendSpeed {
         SendSpeed {
-            samples: VecDeque::with_capacity(SEND_SPEED_SLOTS),
-            bytes: 0,
+            samples: VecDeque::with_capacity(SEND_SPEED_SLOTS + 1),
             busy: Duration::ZERO,
             busy_since: None,
+            last_bps: None,
         }
     }
 
-    fn is_idle(&self) -> bool {
-        self.busy_since.is_none()
-    }
-
-    /// The sender has something to send from `now` on.
+    /// The sender has something to send again from `now` on.
     fn resume(&mut self, now: Instant) {
         self.busy_since.get_or_insert(now);
     }
@@ -421,35 +422,34 @@ impl SendSpeed {
         }
     }
 
-    fn on_sent(&mut self, now: Instant, bytes: usize) {
-        self.bytes += bytes as u64;
-        let Some(since) = self.busy_since else {
-            return;
-        };
-        let busy = self.busy + now.saturating_duration_since(since);
-        if busy >= SEND_SPEED_SLOT {
-            if self.samples.len() == SEND_SPEED_SLOTS {
-                self.samples.pop_front();
-            }
-            self.samples.push_back((self.bytes, busy));
-            self.bytes = 0;
-            self.busy = Duration::ZERO;
-            self.busy_since = Some(now);
-        }
+    fn busy_until(&self, now: Instant) -> Duration {
+        self.busy
+            + self
+                .busy_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 
-    /// Bits per second, once at least two samples' worth of busy time has been measured.
-    fn bits_per_second(&self, now: Instant) -> Option<f64> {
-        let open = self
-            .busy_since
-            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
-        let (bytes, busy) = self
+    /// Records that `packets` packets (of `packet_len` bytes) have been sent so far, and returns
+    /// the speed in bits per second once two samples' worth of busy time has been measured.
+    fn sample(&mut self, now: Instant, packets: u64, packet_len: usize) -> Option<f64> {
+        let busy = self.busy_until(now);
+        if self
             .samples
-            .iter()
-            .fold((self.bytes, self.busy + open), |(bytes, busy), &(b, t)| {
-                (bytes + b, busy + t)
-            });
-        (busy >= SEND_SPEED_SLOT * 2).then(|| bytes as f64 * 8.0 / busy.as_secs_f64())
+            .back()
+            .is_none_or(|&(_, at)| busy >= at + SEND_SPEED_SLOT)
+        {
+            if self.samples.len() > SEND_SPEED_SLOTS {
+                self.samples.pop_front();
+            }
+            self.samples.push_back((packets, busy));
+        }
+        let &(first_packets, first_busy) = self.samples.front()?;
+        let span = busy.saturating_sub(first_busy);
+        if span >= SEND_SPEED_SLOT * 2 {
+            let bits = packets.saturating_sub(first_packets) as f64 * packet_len as f64 * 8.0;
+            self.last_bps = Some(bits / span.as_secs_f64());
+        }
+        self.last_bps
     }
 }
 
@@ -618,6 +618,7 @@ impl SessionSender {
                 if !self.wait(IDLE_WAIT) {
                     break;
                 }
+                self.send_speed.resume(Instant::now());
                 if self.peer.is_some() && !self.transfers.is_empty() {
                     let idle = started.elapsed();
                     self.counters.idle += idle;
@@ -628,9 +629,6 @@ impl SessionSender {
                 continue;
             }
 
-            if self.send_speed.is_idle() {
-                self.send_speed.resume(Instant::now());
-            }
             let slot = self.pick_sendable();
             let packet_len = {
                 let block = self.blocks[slot].as_ref().expect("sendable slot is active");
@@ -1001,7 +999,11 @@ impl SessionSender {
         let pacing_bps = self.rate.rate_bps();
         let sending_bps = self
             .send_speed
-            .bits_per_second(Instant::now())
+            .sample(
+                Instant::now(),
+                self.next_pn.load(Ordering::Relaxed),
+                transfer.packet_len,
+            )
             .map_or(pacing_bps, |speed| speed.min(pacing_bps));
         let loss = self.rate.loss_estimate().clamp(0.0, 0.9);
         let block_wire_bytes =
@@ -1375,7 +1377,7 @@ impl SessionSender {
             rate_mbps = (self.rate.rate_bps() / 1e6) as u64,
             send_speed_mbps = self
                 .send_speed
-                .bits_per_second(Instant::now())
+                .last_bps
                 .map_or(0, |speed| (speed / 1e6) as u64),
             loss_estimate = format_args!("{:.4}", self.rate.loss_estimate()),
             rtt_ms = self.rtt.as_secs_f64() * 1e3,
@@ -1428,7 +1430,6 @@ impl SessionSender {
         let now = Instant::now();
         let packet_number = self.next_pn.fetch_add(1, Ordering::Relaxed);
         self.rate.on_send(now, packet_number);
-        self.send_speed.on_sent(now, packet_len);
         let block = self.blocks[slot].as_mut().expect("sendable slot is active");
         let esi = block.next_esi(&self.prp);
 
@@ -1582,24 +1583,28 @@ mod tests {
     fn send_speed_counts_busy_time_only() {
         let start = Instant::now();
         let ms = |n: u64| start + Duration::from_millis(n);
+        // 1000-byte packets, 1000 per ms while busy: 8 Gbit/s.
         let mut speed = SendSpeed::new();
-        assert_eq!(speed.bits_per_second(start), None);
-        // 1 MB per ms while busy: 8 Gbit/s.
         speed.resume(start);
+        assert_eq!(speed.sample(start, 0, 1000), None);
         for i in 1..=30 {
-            speed.on_sent(ms(i), 1_000_000);
+            speed.sample(ms(i), i * 1000, 1000);
         }
-        speed.pause(ms(30));
-        let busy = speed.bits_per_second(ms(30)).unwrap();
+        let busy = speed.sample(ms(30), 30_000, 1000).unwrap();
         assert!((busy - 8e9).abs() < 0.05e9, "{busy}");
-        // A second of idleness changes nothing, and the speed carries over.
-        assert_eq!(speed.bits_per_second(ms(1030)), Some(busy));
-        // At half the speed for long enough, only recent samples count.
+        // A second of idleness (sampled during it, too) changes nothing.
+        speed.pause(ms(30));
+        assert_eq!(speed.sample(ms(500), 30_000, 1000), Some(busy));
         speed.resume(ms(1030));
+        let after_idle = speed.sample(ms(1040), 40_000, 1000).unwrap();
+        assert!((after_idle - 8e9).abs() < 0.05e9, "{after_idle}");
+        // At half the speed for long enough, only recent samples count.
+        let mut packets = 40_000;
         for i in 1..=400 {
-            speed.on_sent(ms(1030 + 2 * i), 1_000_000);
+            packets += 500;
+            speed.sample(ms(1040 + i), packets, 1000);
         }
-        let slower = speed.bits_per_second(ms(1830)).unwrap();
+        let slower = speed.sample(ms(1440), packets, 1000).unwrap();
         assert!((slower - 4e9).abs() < 0.05e9, "{slower}");
     }
 

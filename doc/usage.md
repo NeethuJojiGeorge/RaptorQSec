@@ -119,6 +119,26 @@ bash scripts/bench-matrix.sh --label main
 
 Each script's header (or `--help`) documents its options.
 
+### Comparing sender builds on one machine
+
+`bench` shares one process (allocator, coding threads, caches) between server and client, so
+a client-side change can move the sender's speed by several percent (design.md, "Overload").
+To compare servers, run them as separate processes on separate physical cores, with the same
+client for every server (Linux; here core *i* is CPUs *i* and *i*+8):
+
+```
+transport gen-certs --out-dir /tmp/rqt-certs
+taskset -c 0-3,8-11 ./server-build --log "error,transport::server::sender=debug" server \
+    --listen 127.0.0.1:4433 --data-port 4434 \
+    --cert /tmp/rqt-certs/server.pem --key /tmp/rqt-certs/server.key &
+taskset -c 4-7,12-15 ./client-build --log error get random:1:256M --server 127.0.0.1:4433 \
+    --ca /tmp/rqt-certs/ca.pem --repeat 4 [--delay 25ms]
+kill %1
+```
+
+Compare the sender statistics' `thread_cpu_ms` per packet with round means (one server run
+per round) over 4–6 interleaved rounds: thread placement moves a run by up to ±6%.
+
 ### Between two machines
 
 `bench` runs both ends in one process. Between machines, `transport server` runs on one and

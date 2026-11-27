@@ -108,8 +108,10 @@ round trip cannot be hidden by later blocks: it delays completion by a round tri
 `tail_block_count = ceil(speed · (RTT + 20 ms) / block wire bytes) + interleave_blocks` blocks
 (and every block once all have been scheduled) therefore get a tail margin, for first budgets
 and top-ups. `speed` is what the sender achieves while it has something to send (`SendSpeed`:
-bytes per second of sending and pacing time over the last ~160 ms of it, idle time excluded,
-at most the pacing rate), and a block's wire bytes are its loss-compensated budget in packets,
+packets per second of sending and pacing time over the last ~160 ms of it, idle time
+excluded, at most the pacing rate; sampled from the packet-number counter whenever a block's
+budget is set, so sending a packet costs nothing extra), and a block's wire bytes are its
+loss-compensated budget in packets,
 `K / (1 − p) · packet length`. The pacing rate and source bytes, used before, gave 256-symbol
 blocks at 100 ms RTT the tail margin on 37–58% of every transfer (Linux: pacing rate 7.5–10
 Gbit/s, the `--max-rate` cap, while the CPU-limited sender achieved ~5.2), against about a
@@ -383,14 +385,62 @@ the receive call excluded):
   Under overload a stored symbol now costs only ~0.15 µs more than unloaded. The per-block
   buffer (a 346 KB allocation when a block starts, freed on a coding thread) raised the
   receive thread's minor page faults from ~7 to ~23 per 1,000 datagrams under overload (~6
-  to ~11 unloaded), ~0.5% of its time by the usual cost of a fault. Yet loss-free transfers,
-  where the sender's CPU is the limit, came out ~3% slower in every round (diag21–22, "Tail
-  margins at 256 symbols"): consistent with the buffers going through the allocator to and
-  from the OS and slowing the other threads through the shared cache, not measured. The
-  buffers are now recycled (`ActiveBudget::take_buffer` / `put_buffer`, up to 32 spares per
-  client, ~11 MB); to be measured with the sender's CPU per packet. What is left of the
-  overload gap (3.16 against 3.62) is mostly the cold queue: 0.32 µs per datagram in the
-  receive call against 0.16, for ~1.12 datagrams per stored symbol.
+  to ~11 unloaded), ~0.5% of its time by the usual cost of a fault. The buffers are now
+  recycled (`ActiveBudget::take_buffer` / `put_buffer`, up to 32 spares per client, ~11 MB).
+  What is left of the overload gap (3.16 against 3.62) is mostly the cold queue: 0.32 µs per
+  datagram in the receive call against 0.16, for ~1.12 datagrams per stored symbol.
+* **Loss-free transfers ~3% slower** with the symbol store and the tail change together
+  (diag21–23, every round; "Tail margins at 256 symbols"). Without loss the sender's CPU is
+  the limit, and diag23 (3 rounds, 9 warm transfers per cell) located it there: the sender
+  thread's CPU per packet rose 5–8% in every scenario (loopback 1.452 → 1.520 µs, rtt50
+  1.550 → 1.656, rtt100-loss2 2.052 → 2.179), with no idle or pacing time, while the client's
+  threads got cheaper (receive thread 48% → 38% busy on loopback, emulated delivery thread
+  76% → 67% at rtt50) and slept as often per datagram (so the sender's kernel work to wake
+  them did not change). `perf stat -t` on the sender thread: same cycles, 3.5% fewer
+  instructions, IPC 1.37 → 1.32, last-level cache misses unchanged. Recycling the buffers did
+  not change it (1.533 µs). The sender's only per-packet change was its speed meter (an
+  update per packet, ~70 instructions by the counts); it now samples the packet-number
+  counter when a block's budget is set instead. diag24 (3 rounds, sender CPU per packet,
+  round means as the unit since transfers of one run share a process):
+
+  | Build | Loopback | rtt50 |
+  |---|---|---|
+  | base | 1.469 µs (rounds 1.503 / 1.462 / 1.442) | 1.567 (1.540 / 1.565 / 1.598) |
+  | client changes only (sender of 62bb7d6) | 1.479 (1.477 / 1.472 / 1.487) | 1.629 (1.623 / 1.665 / 1.598) |
+  | per-packet meter (diag23 build) | 1.505 (1.523 / 1.484 / 1.508) | 1.688 (1.692 / 1.726 / 1.645) |
+  | sampling meter (current) | 1.520 (1.493 / 1.533 / 1.534) | 1.638 (1.650 / 1.655 / 1.608) |
+
+  The scenarios disagree: on loopback the client changes cost the sender nothing and the
+  sender changes ~3%, even without per-packet work; at rtt50 the client changes cost ~4%
+  and the sampling meter recovered the per-packet meter's extra ~3%. `perf stat -t` (3 s
+  per build) disagreed with both (the diag23 build ran as many instructions per second as
+  base, the client-only and current builds 2% fewer). The current sender's per-packet code is
+  the same as base's, its cache misses are unchanged, and the client's threads got cheaper:
+  the remaining 2–4% is at the limit of what these runs resolve (round means spread 4–7%),
+  with no mechanism found; code layout or thread placement effects are possible. On Windows
+  (loss-free loopback, 2 interleaved rounds) the new build was not slower (4.26 against 4.10
+  Gbit/s warm).
+
+  Six interleaved rounds (diag25) made it unambiguous inside `bench`: sender CPU per packet
+  1.446 → 1.502 µs on loopback and 1.582 → 1.665 at rtt50, every round of the new build above
+  every round of base; warm goodput 7.41 → 7.13 and 5.81 → 5.52 Gbit/s. `perf record` on the
+  sender thread: the same profile except the copy of source symbols out of raptorq's encoder
+  (`__memmove_avx_unaligned_erms` 15.6% → 17.4%, `encode_symbol_into` 1.7% → 2.4%), unchanged
+  code reading memory that had become slower to reach. The encoder keeps each source symbol
+  as its own allocation, made on a coding thread; `bench` runs server and client in one
+  process, sharing the allocator, the coding pool and the caches, so the client's changes
+  can change where and how warm that memory is. With server and client as separate processes
+  on separate physical cores (diag26, `taskset`, same new client for both servers, 4 rounds):
+
+  | Server | Loopback: per packet (round means) / warm goodput | rtt50: per packet / warm goodput |
+  |---|---|---|
+  | base | 1.534 µs (1.481–1.575) / 7.00 Gbit/s | 1.683 (1.657–1.696) / 5.46 |
+  | new | 1.609 (1.513–1.702) / 6.69 | 1.657 (1.637–1.679) / 5.58 |
+
+  At rtt50 the new server is slightly faster; on loopback its round means span more than the
+  difference (one round faster than base's mean), as when the sender shares a physical core
+  with a busy coding thread in some runs and not in others. So the consistent loss is mostly
+  an artifact of the shared process, not a cost of the new sender in a deployment.
 * With emulation at 25 ms the per-block loss is spread too (standard deviation 0.15–0.19,
   surplus 14%) although the kernel drops nothing there: a second, RTT-dependent cause, not
   identified. The emulator's delivery thread also schedules every arrival, dropped or not
@@ -808,6 +858,14 @@ Without loss and at 2% the new build was ~3% slower in every round (warm transfe
 diag21 and diag22: loopback ~7.18 against ~7.41 Gbit/s, rtt50 ~5.59 against ~5.83), where
 the tail cannot matter (no top-ups, no late ends): see the per-block buffers under
 "Overload".
+
+Final matrix with every change of this round (diag25, 2 rounds, against the build before
+them; means including first transfers): goodput loopback 6.76 / 6.65 against 6.70 / 6.73,
+rtt50 4.98 / 4.97 against 5.00 / 4.95, rtt100-loss10 3.10 / 3.01 against 3.20 / 3.01,
+rtt100-loss2 3.15 / 3.33 against 3.38 / 3.44, burst1ms 4.23 / 4.05 against 4.08 / 4.41,
+bottlenecks unchanged; beyond K rtt100-loss10 3.33 / 3.23% against 7.26 / 4.61%,
+rtt100-loss2 1.72 / 1.79 against 2.68 / 2.54, burst1ms 4.03 / 4.13 against 5.27 / 4.91, cjit
+1.34 / 1.32 against 1.69 / 1.61, jit5 1.32 / 1.33 against 2.91 / 2.50.
 
 ### Defaults and the machine
 

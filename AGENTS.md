@@ -386,11 +386,26 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   `idle_tail_ms` (one RTT is inherent) and `tail_top_ups` as well as beyond K. Bulk budgets
   and top-ups cost ≤ 0.7%; the tail margin per block hits the 10% cap at 10% loss.
 * Loss-free (and 2% loss) goodput came out ~3% lower with the per-block `SymbolStore` and
-  the tail change together (diag21–22, every round, loopback ~7.18 against ~7.41 Gbit/s warm),
-  where the tail cannot matter. Suspected: the per-block buffers (one 346 KB allocation per
-  block, freed on a coding thread, twice the receive thread's page faults) slowing the
-  CPU-limited sender through the shared cache. Buffers are now recycled
-  (`ActiveBudget::take_buffer`); compare builds by the sender's `thread_cpu_ms` per packet.
+  the tail change together (diag21–23, every round, loopback ~7.18 against ~7.41 Gbit/s warm).
+  diag23: the CPU-limited sender spent 5–8% more CPU per packet in every scenario (same
+  cycles, fewer instructions, IPC 1.37 → 1.32, last-level misses unchanged) while the client
+  threads got cheaper; recycling the block buffers did not change it. The per-packet speed
+  meter update is gone (`SendSpeed` samples the packet-number counter at block installs).
+  diag24 with a client-only build (fb28607 with `server/sender.rs` of 62bb7d6): loopback
+  blamed the sender changes (~3%, even without per-packet work), rtt50 the client changes
+  (~4%), perf disagreed with both. diag25 (6 rounds) made it consistent inside `bench` (+4–5%
+  sender CPU per packet, the extra time in copying source symbols out of raptorq's encoder);
+  with server and client as separate processes (diag26) the new server was 1.5% faster at
+  rtt50 and within the run-to-run spread on loopback: mostly an artifact of `bench`'s shared
+  process (design.md, "Overload").
+* `bench` runs server and client in one process (one allocator, one coding pool, shared
+  caches): a client-side change can change the sender's speed, by 4–5% in diag25. Judge
+  sender-speed effects with separate processes (`transport server` and `transport get
+  --repeat`, pinned to separate physical cores with `taskset`; usage.md, "Comparing sender
+  builds on one machine") and
+  client changes by the client threads' load lines; use round means as the unit (one run's
+  transfers share placement), over 4–6 rounds, since a run's thread placement moves the
+  sender's CPU per packet by up to ±6%.
 * Overload against a fixed rate (design.md, "Overload"): a client slowed to ~3.5 Gbit/s
   loses ~20% of its goodput against a sender at a fixed 6 Gbit/s with the default 8 MiB
   socket buffer and full 32-message receive batches (2.83 against 3.55 Gbit/s adaptive),
