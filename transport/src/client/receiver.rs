@@ -611,13 +611,41 @@ pub const DEFAULT_MAX_ACTIVE_BYTES: u64 = 768 << 20;
 pub struct ActiveBudget {
     used: AtomicU64,
     limit: u64,
+    /// Symbol buffers of blocks whose first decoding attempt has run, for blocks starting
+    /// later (`SymbolStore`): one per block, ~350 KB each at the default size.
+    spare: Mutex<Vec<Vec<u8>>>,
 }
+
+/// Spare symbol buffers kept for reuse, across the transfers of a client (~11 MB at the
+/// default block size). Allocating one per block and freeing it on a coding thread doubled
+/// the receive thread's page faults (the allocator returns large free areas to the OS).
+const SPARE_BUFFERS: usize = 32;
 
 impl ActiveBudget {
     pub fn new(limit: u64) -> ActiveBudget {
         ActiveBudget {
             used: AtomicU64::new(0),
             limit,
+            spare: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// An empty buffer for at least `capacity` bytes, reused if a spare one is large enough.
+    fn take_buffer(&self, capacity: usize) -> Vec<u8> {
+        let spare = self.spare.lock().unwrap().pop();
+        match spare {
+            Some(mut buffer) if buffer.capacity() >= capacity => {
+                buffer.clear();
+                buffer
+            }
+            _ => Vec::with_capacity(capacity),
+        }
+    }
+
+    fn put_buffer(&self, buffer: Vec<u8>) {
+        let mut spare = self.spare.lock().unwrap();
+        if spare.len() < SPARE_BUFFERS {
+            spare.push(buffer);
         }
     }
 
@@ -664,10 +692,16 @@ struct SymbolStore {
 }
 
 impl SymbolStore {
+    #[cfg(test)]
     fn with_capacity(symbols: usize, symbol_size: usize) -> SymbolStore {
+        SymbolStore::with_buffer(symbols, Vec::with_capacity(symbols * symbol_size))
+    }
+
+    /// A store for `symbols` symbols whose bytes go into `data` (empty, with room for them).
+    fn with_buffer(symbols: usize, data: Vec<u8>) -> SymbolStore {
         SymbolStore {
             esis: Vec::with_capacity(symbols),
-            data: Vec::with_capacity(symbols * symbol_size),
+            data,
         }
     }
 
@@ -702,14 +736,15 @@ impl SymbolStore {
         Some(block)
     }
 
-    fn into_packets(self, symbol_size: usize) -> impl Iterator<Item = EncodingPacket> {
-        let SymbolStore { esis, data } = self;
-        esis.into_iter().enumerate().map(move |(i, esi)| {
-            EncodingPacket::new(
-                PayloadId::new(0, esi),
-                data[i * symbol_size..][..symbol_size].to_vec(),
-            )
-        })
+    fn packets(&self, symbol_size: usize) -> impl Iterator<Item = EncodingPacket> + '_ {
+        self.esis
+            .iter()
+            .zip(self.data.chunks_exact(symbol_size))
+            .map(|(&esi, symbol)| EncodingPacket::new(PayloadId::new(0, esi), symbol.to_vec()))
+    }
+
+    fn into_buffer(self) -> Vec<u8> {
+        self.data
     }
 }
 
@@ -943,9 +978,9 @@ impl TransferRx {
                 }
                 state.active_bytes += block_len;
                 *slot = BlockSlot::Collecting {
-                    store: SymbolStore::with_capacity(
+                    store: SymbolStore::with_buffer(
                         source_symbols as usize,
-                        usize::from(self.layout.symbol_size),
+                        self.budget.take_buffer(block_len as usize),
                     ),
                     decoder: None,
                 };
@@ -994,23 +1029,28 @@ impl TransferRx {
         all_source: bool,
     ) {
         let symbol_size = usize::from(self.layout.symbol_size);
+        let block_len = self.layout.padded_block_len(block);
+        // The block's own buffer (not a small one of queued symbols) goes back for reuse.
+        let recycle = |store: SymbolStore| {
+            let buffer = store.into_buffer();
+            if buffer.capacity() >= block_len {
+                self.budget.put_buffer(buffer);
+            }
+        };
         if all_source
             && decoder.is_none()
             && let Some(data) =
                 store.assemble_sources(self.layout.block_symbols(block), symbol_size)
         {
-            drop(store);
+            recycle(store);
             self.finish_block(block, data);
             return;
         }
-        let mut decoder = decoder.unwrap_or_else(|| {
-            Box::new(SourceBlockDecoder::new(
-                0,
-                &self.oti,
-                self.layout.padded_block_len(block) as u64,
-            ))
-        });
-        if let Some(data) = decoder.decode(store.into_packets(symbol_size)) {
+        let mut decoder = decoder
+            .unwrap_or_else(|| Box::new(SourceBlockDecoder::new(0, &self.oti, block_len as u64)));
+        let decoded = decoder.decode(store.packets(symbol_size));
+        recycle(store);
+        if let Some(data) = decoded {
             drop(decoder);
             self.finish_block(block, data);
             return;
@@ -1491,10 +1531,28 @@ mod tests {
             repair.push(esi, &[0, 0]);
         }
         assert_eq!(repair.assemble_sources(3, 2), None);
-        let packets: Vec<_> = store.into_packets(2).collect();
+        let packets: Vec<_> = store.packets(2).collect();
         assert_eq!(packets.len(), 3);
         assert_eq!(packets[1].payload_id().encoding_symbol_id(), 0);
         assert_eq!(packets[1].data(), &[1, 2]);
+    }
+
+    #[test]
+    fn symbol_buffers_are_reused_up_to_a_bound() {
+        let budget = ActiveBudget::new(DEFAULT_MAX_ACTIVE_BYTES);
+        let buffer = budget.take_buffer(1000);
+        let address = buffer.as_ptr();
+        budget.put_buffer(buffer);
+        let reused = budget.take_buffer(1000);
+        assert_eq!(reused.as_ptr(), address);
+        assert!(reused.is_empty());
+        // Too small for the request: a new one instead.
+        budget.put_buffer(reused);
+        assert!(budget.take_buffer(2000).capacity() >= 2000);
+        for _ in 0..SPARE_BUFFERS + 5 {
+            budget.put_buffer(Vec::with_capacity(10));
+        }
+        assert_eq!(budget.spare.lock().unwrap().len(), SPARE_BUFFERS);
     }
 
     #[test]

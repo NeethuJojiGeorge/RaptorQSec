@@ -381,9 +381,16 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   in the matrix), and every top-up gets the tail margin once the tail has started
   (`tail_started`): without that, second top-ups of blocks just before the smaller tail ended
   after the last packet (half the transfers at 10% loss waited ~50 ms longer, goodput fell).
-  The top-up rule is not yet measured on Linux. Judge tail changes by `idle_tail_ms` (one RTT
-  is inherent) and `tail_top_ups` as well as beyond K. Bulk budgets and top-ups cost ≤ 0.7%;
-  the tail margin per block hits the 10% cap at 10% loss.
+  With both (diag22, 100 ms RTT): 10% loss 3.54 against 3.49 Gbit/s, beyond K 3.2 against
+  5.3%; matrix beyond K −0.7 to −1.6 points at 2–10% loss. Judge tail changes by
+  `idle_tail_ms` (one RTT is inherent) and `tail_top_ups` as well as beyond K. Bulk budgets
+  and top-ups cost ≤ 0.7%; the tail margin per block hits the 10% cap at 10% loss.
+* Loss-free (and 2% loss) goodput came out ~3% lower with the per-block `SymbolStore` and
+  the tail change together (diag21–22, every round, loopback ~7.18 against ~7.41 Gbit/s warm),
+  where the tail cannot matter. Suspected: the per-block buffers (one 346 KB allocation per
+  block, freed on a coding thread, twice the receive thread's page faults) slowing the
+  CPU-limited sender through the shared cache. Buffers are now recycled
+  (`ActiveBudget::take_buffer`); compare builds by the sender's `thread_cpu_ms` per packet.
 * Overload against a fixed rate (design.md, "Overload"): a client slowed to ~3.5 Gbit/s
   loses ~20% of its goodput against a sender at a fixed 6 Gbit/s with the default 8 MiB
   socket buffer and full 32-message receive batches (2.83 against 3.55 Gbit/s adaptive),
@@ -399,7 +406,7 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
   sees them only on the coding thread (diag21: 6 Gbit/s 3.16 against 2.98 Gbit/s, per stored
   symbol 2.90 against 3.23 µs; adaptive 3.62 against 3.56). Left: ~11% (3.16 against 3.62),
   mostly the cold socket queue (receive call 0.32 against 0.16 µs per datagram); the
-  per-block buffers add minor page faults (~0.5% of the thread; could be recycled).
+  per-block buffers added minor page faults (now recycled, see the loss-free item above).
   Emulation at 25 ms shows a second, unidentified cause of per-block loss spread. Which
   defaults depend on the machine: design.md, "Defaults and the machine".
 * Rate control: delay-based congestion signal, ECN, fairness tests with competing flows (the

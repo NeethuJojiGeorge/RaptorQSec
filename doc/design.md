@@ -381,10 +381,15 @@ the receive call excluded):
   transfers per cell): fixed 6 Gbit/s 3.09–3.22 Gbit/s (mean 3.16) against 2.87–3.11 (2.98),
   a per stored symbol 2.90 against 3.23 µs; adaptive 3.62 against 3.56, 2.75 against 2.83 µs.
   Under overload a stored symbol now costs only ~0.15 µs more than unloaded. The per-block
-  buffer (a 346 KB allocation when a block starts) raised the receive thread's minor page
-  faults from ~7 to ~23 per 1,000 datagrams under overload (~6 to ~11 unloaded), ~0.5% of
-  its time by the usual cost of a fault; recycling the buffers would remove that. What is
-  left of the ~11% (3.16 against 3.62) is mostly the cold queue: 0.32 µs per datagram in the
+  buffer (a 346 KB allocation when a block starts, freed on a coding thread) raised the
+  receive thread's minor page faults from ~7 to ~23 per 1,000 datagrams under overload (~6
+  to ~11 unloaded), ~0.5% of its time by the usual cost of a fault. Yet loss-free transfers,
+  where the sender's CPU is the limit, came out ~3% slower in every round (diag21–22, "Tail
+  margins at 256 symbols"): consistent with the buffers going through the allocator to and
+  from the OS and slowing the other threads through the shared cache, not measured. The
+  buffers are now recycled (`ActiveBudget::take_buffer` / `put_buffer`, up to 32 spares per
+  client, ~11 MB); to be measured with the sender's CPU per packet. What is left of the
+  overload gap (3.16 against 3.62) is mostly the cold queue: 0.32 µs per datagram in the
   receive call against 0.16, for ~1.12 datagrams per stored symbol.
 * With emulation at 25 ms the per-block loss is spread too (standard deviation 0.15–0.19,
   surplus 14%) although the kernel drops nothing there: a second, RTT-dependent cause, not
@@ -784,11 +789,25 @@ end instead of ~100 (one round trip, inherent), with top-ups counted in the tail
 that had been topped up before (second rounds), and matrix rtt100-loss10 fell from 3.00 /
 2.99 to 2.67 / 2.90 Gbit/s, burst1ms from 4.25 / 4.28 to 4.03 / 3.95. Hence the tail margin
 for every top-up once the tail has started (above). Windows spot check with it (4 transfers,
-10% loss): 145–162 tail blocks, end waits 92–101 ms, no tail top-ups, beyond K 2.7–3.0%. To
-be measured on Linux. (Loopback and rtt50, without loss, came out 3% lower with the new build
-in both rounds, 6.69 / 6.62 against 6.89 / 6.92 and 4.77 / 4.92 against 4.88 / 5.12: within
-the spread of the same code across runs, e.g. rtt50 4.86–5.12 in diag19 and diag21, and no
-top-ups happen there.)
+10% loss): 145–162 tail blocks, end waits 92–101 ms, no tail top-ups, beyond K 2.7–3.0%.
+
+Linux (diag22, 100 ms RTT, 3 rounds × 4 transfers, 9 warm transfers per cell; "late" = end
+wait above 125 ms):
+
+| Build | 10% loss: goodput (mean) / beyond K / late | 2% loss: goodput (mean) / beyond K / late |
+|---|---|---|
+| old tail (pacing rate, source bytes) | 2.56–3.76 (3.49) / 5.27% / 1 of 9 | 3.75–4.11 (3.94) / 2.63% / 0 |
+| smaller tail (diag21) | 2.54–3.57 (3.28) / 3.58% / 1 of 9 | 3.57–3.88 (3.74) / 1.69% / 0 |
+| smaller tail, top-ups with margin | 3.42–3.59 (3.54) / 3.23% / 1 of 9 | 3.75–3.97 (3.83) / 1.76% / 0 |
+
+Matrix, new against the old tail (2 rounds): beyond K rtt100-loss10 3.26 / 3.30 against 4.88 /
+4.34%, rtt100-loss2 1.72 / 1.85 against 2.38 / 2.66, burst1ms 4.01 / 3.93 against 4.80 /
+7.40, jit5 1.27 / 1.31 against 2.81 / 1.80; goodput rtt100-loss10 2.98 / 3.09 against 3.20 /
+2.81. At 10% loss the waste fell by ~2 points at unchanged goodput (and steadier transfers).
+Without loss and at 2% the new build was ~3% slower in every round (warm transfers over
+diag21 and diag22: loopback ~7.18 against ~7.41 Gbit/s, rtt50 ~5.59 against ~5.83), where
+the tail cannot matter (no top-ups, no late ends): see the per-block buffers under
+"Overload".
 
 ### Defaults and the machine
 
