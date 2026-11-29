@@ -110,7 +110,7 @@ holds shared helpers). They take the same options, as `-Name` and `--name` respe
 |---|---|---|
 | `scripts\bench-matrix.ps1` | `scripts/bench-matrix.sh` | `bench` over a matrix of emulated paths |
 | `scripts\bench-crypto.ps1` | `scripts/bench-crypto.sh` | cost of the AEAD and the permutation (below) |
-| `scripts\bench-corrupt.ps1` | `scripts/bench-corrupt.sh` | corrupted packets against the same rate of loss, optionally without the AEAD (below) |
+| `scripts\bench-corrupt.ps1` | `scripts/bench-corrupt.sh` | corrupted packets against the same rate of loss, with and without the AEAD and the permutation (below) |
 | `scripts\trace-bench.ps1` | `scripts/trace-bench.sh` | one scenario with the rate-controller and emulator logs, summarized per transfer (diagnosis) |
 | `scripts\remote-server.ps1` | `scripts/remote-server.sh` | server side of a two-machine benchmark |
 | `scripts\remote-bench.ps1` | `scripts/remote-bench.sh` | client side of a two-machine benchmark |
@@ -243,15 +243,20 @@ use such a build for real transfers; normal builds do not have the flags.
 `--corrupt P` (emulation, below) flips one bit in a share P of the packets in each direction.
 The data channel's AEAD rejects them before their symbol is used, so they cost what lost
 packets cost; the bench report then shows `client rejected N datagrams` next to the emulator's
-`N corrupted`. `bench-corrupt` compares, interleaved on the same emulated paths (2 and 50 ms
-RTT): no impairment, loss P and corruption P (default 2%), and with an `insecure-bench` build
-corruption P without the AEAD, where nothing detects the corruption: transfers fail (a decoded
-block does not match, or a corrupted packet number stalls the transfer until
-`--stall-timeout`, 5 s in the script), and the table counts the failed sessions:
+`N corrupted`. `bench-corrupt` runs, interleaved on the same emulated paths (2 and 50 ms RTT),
+no impairment, loss P and corruption P (default 2%), each under the four protection settings of
+`bench-crypto` (AEAD and permutation each on or off). It needs the `insecure-bench` build
+(above), which runs every row; `-NormalExe`/`--normal-exe` adds the normal build. The table
+gives each row's warm goodput relative to full protection under the same impairment
+(`vs_full`) and to the same protection without impairment (`vs_clean`), symbols beyond K,
+observed loss, rejected datagrams per transfer and failed sessions. Without the AEAD nothing
+detects corruption, so those corruption rows fail (a decoded block does not match, or a
+corrupted packet number stalls the transfer until `--stall-timeout`, 5 s in the script), and
+the first error of each is printed. The default (3 rounds) takes about 7 minutes:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-corrupt.ps1 [-Rate 0.02] [-Rounds 3] [-InsecureExe target\insecure\release\transport.exe]
-bash scripts/bench-corrupt.sh [--rate 0.02] [--rounds 3] [--insecure-exe target/insecure/release/transport]
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-corrupt.ps1 [-Rate 0.02] [-Rounds 3] [-OnlyList rtt50] [-NormalExe target\release\transport.exe]
+bash scripts/bench-corrupt.sh [--rate 0.02] [--rounds 3] [--only rtt50] [--normal-exe target/release/transport]
 ```
 
 ## Network emulation (netem-like)

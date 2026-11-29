@@ -258,10 +258,12 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 * Corruption (`--corrupt P`, one flipped bit per corrupted packet): the client's
   `rejected_datagrams()` (bench: "client rejected N datagrams") should equal the data packets
   among the downlink's `corrupted` (which also counts QUIC packets), and the transfer should
-  cost what loss P costs; `scripts/bench-corrupt.*` compares them interleaved, and with
-  `--insecure-exe` also corruption without the AEAD, which fails (that is the comparison, not
-  a bug: nothing detects corruption without it). Items pushed with `DelayLine::push` are never
-  corrupted; only `push_bytes` reaches the bytes.
+  cost what loss P costs. `scripts/bench-corrupt.*` compares no impairment, loss P and
+  corruption P interleaved, each under the four protection settings of `bench-crypto` (needs
+  the `insecure-bench` build; `--normal-exe` adds the normal one). Its corruption rows without
+  the AEAD fail (block mismatch, or a corrupted packet number stalls the transfer): that is the
+  comparison, not a bug, since nothing detects corruption without it. Items pushed with
+  `DelayLine::push` are never corrupted; only `push_bytes` reaches the bytes.
 * For bursty loss, compare "symbols received vs source symbols" over `--repeat` runs, not the
   total overhead: time-based outages make the realized loss of single runs vary widely.
 * When the sender outruns the client's emulated receive path (on Linux, GRO lets the reader

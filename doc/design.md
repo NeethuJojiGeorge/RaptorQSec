@@ -232,8 +232,10 @@ packets corrupted by the emulator, the client rejected exactly the corrupted dat
 the transfer cost about what 2% loss costs (Windows spot checks with `bench-corrupt`, 3 short
 runs of one warm 32 MiB transfer per variant at 2 ms RTT: 3.45–3.64 Gbit/s against 3.25–3.59
 for loss, beyond K 1.49–1.81% against 1.39–1.87%; single transfers, so only a rough check).
-Without the AEAD (`--insecure-no-aead`) the same corruption made the transfer fail: "block 4
-does not match the expected random stream".
+Without the AEAD (`--insecure-no-aead`) the same corruption made every session fail, in both
+ways nothing then guards against: "block 4 does not match the expected random stream" (a
+corrupted symbol decoded), or "no data from the server for 5s" (a corrupted packet number moved
+the replay window ahead, so it rejected the packets that followed).
 
 Memory on the client:
 
