@@ -101,6 +101,12 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
   `ServerSession::next_pn` atomic (sender thread + BindAcks). Nonce = `iv XOR pn`.
 * Key epoch is `pn >> KEY_EPOCH_BITS`; both peers must agree (protocol constant).
 * ESIs are < 2^24 (`crypto::ESI_SPACE`); raptorq's `PayloadId::new` asserts this.
+* Nothing of a data-channel datagram may change state before it authenticates (header
+  parsing and the replay check only read; `replay.accept`, statistics and symbols come after
+  `open_packet`). Integrity is per symbol (one symbol per AEAD-sealed packet), and it must stay
+  that way: raptorq decodes a corrupted symbol into a wrong block without an error or a panic
+  (`a_corrupted_symbol_decodes_to_a_wrong_block_without_panicking`). Rejected datagrams are
+  counted (`RxShared::rejected`).
 * Source symbols are sent once; after wrap-around only repair ESIs repeat (`SymbolOrder`).
 * Raptorq source block number is always 0; the transport's 32-bit block ID is authoritative.
 * The client updates `highest_pn` only *after* delivering a symbol, and feedback reads
@@ -246,9 +252,16 @@ warning to stderr ("profiles for the non root package will be ignored", caused b
 
 * `ClientConfig::impairment` / netem flags on `bench` and `get` (`--delay`, `--jitter`,
   `--jitter-distribution`, `--jitter-time`, `--no-reorder`, `--loss`, `--loss-burst`,
-  `--link-rate`, `--queue-limit`, `--downlink-only`) emulate a network path in the client, on
-  both channels and both directions. `Client::emulation_stats()` (including reordering
-  counts) and `Client::rtt()` expose what happened.
+  `--corrupt`, `--link-rate`, `--queue-limit`, `--downlink-only`) emulate a network path in the
+  client, on both channels and both directions. `Client::emulation_stats()` (including
+  reordering and corruption counts) and `Client::rtt()` expose what happened.
+* Corruption (`--corrupt P`, one flipped bit per corrupted packet): the client's
+  `rejected_datagrams()` (bench: "client rejected N datagrams") should equal the data packets
+  among the downlink's `corrupted` (which also counts QUIC packets), and the transfer should
+  cost what loss P costs; `scripts/bench-corrupt.*` compares them interleaved, and with
+  `--insecure-exe` also corruption without the AEAD, which fails (that is the comparison, not
+  a bug: nothing detects corruption without it). Items pushed with `DelayLine::push` are never
+  corrupted; only `push_bytes` reaches the bytes.
 * For bursty loss, compare "symbols received vs source symbols" over `--repeat` runs, not the
   total overhead: time-based outages make the realized loss of single runs vary widely.
 * When the sender outruns the client's emulated receive path (on Linux, GRO lets the reader
@@ -446,7 +459,7 @@ showed no goodput difference against the previous commit (loopback 3.76 → 3.67
 * Small objects are round-trip bound (8 MiB at 100 ms RTT: 0.3–0.5 Gbit/s); sending the first
   data with or before `Accept` already happens, so the remaining cost is the tail round trip
   and rate-controller startup.
-* Emulator extensions: duplication, corruption, partial-loss Gilbert-Elliott states
+* Emulator extensions: duplication, partial-loss Gilbert-Elliott states
   (`1-h < 100%`, `1-k > 0`), outages shared by both directions, server-side emulation.
 * Path MTU discovery (today the configured payload size is validated by full-size Bind/
   BindAck, failing with a clear error if too large).

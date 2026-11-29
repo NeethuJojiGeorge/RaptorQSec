@@ -104,14 +104,16 @@ async fn random_object_without_loss() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overloaded_client_completes_against_a_sender_that_ignores_it() {
-    // A client slowed to ~25,000 stored symbols per second (0.3 Gbit/s), a sender at a fixed
+    // A client slowed to ~10,000 stored symbols per second (0.11 Gbit/s), a sender at a fixed
     // 400 Mbit/s (a fixed rate ignores the client's reports): the (emulated) receive buffer
-    // drops what the client cannot take, and top-ups repair the blocks. A 1 MiB buffer holds
-    // ~30 ms at that speed, so it fills within the transfer.
+    // drops what the client cannot take, and top-ups repair the blocks. A 256 KiB buffer holds
+    // ~20 ms at that speed, so it fills within the transfer. The margin matters: the sender
+    // shares the coding threads with the other tests of this binary, and with the client at
+    // 25,000 symbols per second and a 1 MiB buffer it sometimes did not outrun the client.
     let server = start_server(ObjectStore::new(None).unwrap(), |_, _| {}).await;
     let mut config = client_config(&server);
-    config.socket_buffer = 1 << 20;
-    config.client_cost = Duration::from_micros(40);
+    config.socket_buffer = 256 << 10;
+    config.client_cost = Duration::from_micros(100);
     config.impairment = Some(Impairment::downlink(LinkProfile {
         delay: Duration::from_millis(1),
         ..LinkProfile::default()
@@ -150,6 +152,42 @@ async fn random_object_with_heavy_loss() {
     assert_eq!(data, expected);
     // With 25% loss the server must have sent noticeably more than K symbols.
     assert!(report.packets_sent.unwrap() as f64 > report.source_symbols as f64 * 1.2);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_packets_are_rejected_and_the_object_arrives_intact() {
+    // 5% of the packets in each direction get a bit flipped: data packets, QUIC packets of
+    // the control channel and Bind packets. The data channel's AEAD must reject every
+    // corrupted data packet (treated as lost and repaired), QUIC its own, and the object must
+    // arrive bit-exact (SHA-256 verified end to end).
+    let store = ObjectStore::new(None).unwrap();
+    let data = test_data(3_000_000, 5);
+    store.insert_memory("corrupt.bin", data.clone());
+    let server = start_server(store, |_, _| {}).await;
+    let mut config = client_config(&server);
+    config.impairment = Some(Impairment::symmetric(LinkProfile {
+        delay: Duration::from_millis(1),
+        corrupt: 0.05,
+        ..LinkProfile::default()
+    }));
+    let client = Client::connect(config).await.unwrap();
+    let report = fetch(
+        &client,
+        &ObjectId::Name("corrupt.bin".into()),
+        Output::Memory,
+    )
+    .await;
+    assert_eq!(report.verification, Verification::Sha256);
+    assert_eq!(report.data.as_deref(), Some(&data[..]));
+    let (downlink, uplink) = client.emulation_stats().expect("emulation active");
+    let rejected = client.rejected_datagrams();
+    // The downlink counts corrupted QUIC packets too, so it is an upper bound.
+    assert!(rejected > 0, "{downlink:?}");
+    assert!(rejected <= downlink.corrupted, "{rejected} > {downlink:?}");
+    assert!(uplink.corrupted > 0, "{uplink:?}");
+    // Rejected data packets are loss to the sender, which sent more than K symbols.
+    assert!(report.packets_sent.unwrap() > report.source_symbols);
     client.close().await;
 }
 

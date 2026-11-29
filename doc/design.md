@@ -222,6 +222,19 @@ and every further symbol starts another attempt. This keeps Gaussian elimination
 per-symbol bookkeeping (an allocation and a hash-set insert per symbol) off the receive
 thread; the bookkeeping was a main source of its cache misses ("Overload").
 
+Only authenticated symbols get this far: `RxLoop::handle` uses nothing of a datagram before
+`open_packet` succeeds, and counts the datagrams it rejects (malformed header, another
+session, replayed packet number, failed authentication) for `Client::rejected_datagrams`.
+RaptorQ itself cannot tell a corrupted symbol: one that reached the decoder would yield a
+wrong block without an error (security.md, "Data-channel protection"). With 2% of the
+packets corrupted by the emulator, the client rejected exactly the corrupted data packets
+(1,063 of 1,063 in a 64 MiB transfer; the downlink's count also includes QUIC packets) and
+the transfer cost about what 2% loss costs (Windows spot checks with `bench-corrupt`, 3 short
+runs of one warm 32 MiB transfer per variant at 2 ms RTT: 3.45–3.64 Gbit/s against 3.25–3.59
+for loss, beyond K 1.49–1.81% against 1.39–1.87%; single transfers, so only a rough check).
+Without the AEAD (`--insecure-no-aead`) the same corruption made the transfer fail: "block 4
+does not match the expected random stream".
+
 Memory on the client:
 
 * **Blocks in progress** (collected or decoding, ~350 KB each at the defaults) draw on a
@@ -1613,6 +1626,12 @@ direction, so the control and data channels share loss, bottleneck queue and reo
   lateness was ~13 ms with the default 15.6 ms tick and ~1.6 ms with 1 ms resolution.
 * Delay lines are unbounded unless a bottleneck with a queue limit is configured; emulation is
   a testing aid and should not be enabled in production.
+* **Corruption** (`LinkProfile::corrupt`): after admission, `Link::corruption` decides with
+  probability `corrupt` to flip one bit at a uniformly random position (netem's model), counted
+  as `corrupted`. `DelayLine::push` cannot reach an item's bytes and never corrupts;
+  `push_bytes` (items implementing `AsMut<[u8]>`: the QUIC socket's datagrams, the data
+  channel's downlink and the Binds) applies the flip before queueing. No random number is
+  drawn without corruption, so seeded links decide loss and delay as before.
 * **Burst loss** (`LinkProfile::loss_burst`): a Gilbert model (bad state loses everything, good
   state nothing) parameterized by average loss and mean burst length. `BurstLength::Packets`
   switches state per datagram; `BurstLength::Time` alternates exponentially distributed bad

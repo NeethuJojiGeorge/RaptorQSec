@@ -10,7 +10,10 @@
 //! 3. propagation delay `delay` plus a jitter sample: uniform in `delay ± jitter` (netem's
 //!    default) or normal with standard deviation `jitter`, clamped at zero. The jitter is
 //!    independent per datagram, or varies smoothly over time with correlation time
-//!    `jitter_correlation`.
+//!    `jitter_correlation`;
+//! 4. corruption of an admitted datagram with probability `corrupt`: one bit flipped at a
+//!    uniformly random position (netem's `corrupt`), applied where the delay line can reach
+//!    the bytes ([`DelayLine::push_bytes`]); the datagram is delivered all the same.
 //!
 //! As in netem, jitter reorders datagrams unless `reorder` is `false`, in which case no
 //! datagram is delivered before one that entered the link earlier.
@@ -176,6 +179,9 @@ pub struct LinkProfile {
     pub loss: f64,
     /// Lose datagrams in bursts of this mean length instead of independently.
     pub loss_burst: Option<BurstLength>,
+    /// Probability in `[0, 1]` that a delivered datagram has one bit flipped at a random
+    /// position (netem's `corrupt`).
+    pub corrupt: f64,
     /// Bottleneck rate in bits per second; `None` for unlimited.
     pub rate_bps: Option<u64>,
     /// Datagrams that may wait for the bottleneck before tail drop.
@@ -192,6 +198,7 @@ impl Default for LinkProfile {
             reorder: true,
             loss: 0.0,
             loss_burst: None,
+            corrupt: 0.0,
             rate_bps: None,
             queue_limit: DEFAULT_QUEUE_LIMIT,
         }
@@ -207,14 +214,21 @@ impl LinkProfile {
         }
     }
 
-    /// `true` if the link neither delays nor drops anything.
+    /// `true` if the link neither delays, drops nor corrupts anything.
     pub fn is_transparent(&self) -> bool {
-        self.delay.is_zero() && self.jitter.is_zero() && self.loss <= 0.0 && self.rate_bps.is_none()
+        self.delay.is_zero()
+            && self.jitter.is_zero()
+            && self.loss <= 0.0
+            && self.corrupt <= 0.0
+            && self.rate_bps.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
         if !(0.0..1.0).contains(&self.loss) {
             bail!("loss must be in [0, 1)");
+        }
+        if !(0.0..=1.0).contains(&self.corrupt) {
+            bail!("corruption probability must be in [0, 1]");
         }
         if self.rate_bps == Some(0) {
             bail!("bottleneck rate must be positive");
@@ -273,6 +287,9 @@ impl fmt::Display for LinkProfile {
             && self.loss > 0.0
         {
             write!(f, " in bursts of {burst}")?;
+        }
+        if self.corrupt > 0.0 {
+            write!(f, ", corrupt {:.2}%", self.corrupt * 100.0)?;
         }
         if let Some(rate) = self.rate_bps {
             write!(
@@ -340,6 +357,8 @@ pub struct LinkStats {
     pub reordered: u64,
     /// Largest amount of time by which a datagram overtook an earlier one.
     pub max_reorder: Duration,
+    /// Admitted datagrams that had a bit flipped (they are delivered, not dropped).
+    pub corrupted: u64,
 }
 
 impl LinkStats {
@@ -357,6 +376,22 @@ impl LinkStats {
             bytes: self.bytes - earlier.bytes,
             reordered: self.reordered - earlier.reordered,
             max_reorder: self.max_reorder,
+            corrupted: self.corrupted - earlier.corrupted,
+        }
+    }
+}
+
+/// A single bit error at `byte` (mask `bit`) of a datagram, chosen by [`Link::corruption`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitFlip {
+    pub byte: usize,
+    pub bit: u8,
+}
+
+impl BitFlip {
+    pub fn apply(self, data: &mut [u8]) {
+        if let Some(byte) = data.get_mut(self.byte) {
+            *byte ^= self.bit;
         }
     }
 }
@@ -377,6 +412,9 @@ impl fmt::Display for LinkStats {
         }
         if self.receive_drops > 0 {
             write!(f, ", {} receive-buffer drops", self.receive_drops)?;
+        }
+        if self.corrupted > 0 {
+            write!(f, ", {} corrupted", self.corrupted)?;
         }
         Ok(())
     }
@@ -499,6 +537,25 @@ impl Link {
         self.stats.bytes += len as u64;
         self.sequence += 1;
         Some((release, self.sequence))
+    }
+
+    /// Decides whether an admitted datagram of `len` bytes is corrupted, and where: one bit
+    /// at a uniformly random position, with probability `corrupt` (netem's model). Draws
+    /// nothing from the random number generator without corruption, so seeded links behave as
+    /// before.
+    pub fn corruption(&mut self, len: usize) -> Option<BitFlip> {
+        if self.profile.corrupt <= 0.0 || len == 0 {
+            return None;
+        }
+        if self.rng.random::<f64>() >= self.profile.corrupt {
+            return None;
+        }
+        let position = self.rng.random_range(0..len * 8);
+        self.stats.corrupted += 1;
+        Some(BitFlip {
+            byte: position / 8,
+            bit: 1 << (position % 8),
+        })
     }
 
     /// Decides whether a datagram entering at `now` is lost.
@@ -696,8 +753,13 @@ impl<T: Send + 'static> DelayLine<T> {
     }
 
     /// Passes a datagram of `len` bytes through the link. Returns `false` if it was dropped.
+    /// The datagram is never corrupted (see [`push_bytes`](Self::push_bytes)).
     pub fn push(&self, len: usize, item: T) -> bool {
         let admitted = self.link.lock().unwrap().admit(Instant::now(), len);
+        self.schedule(admitted, len, item)
+    }
+
+    fn schedule(&self, admitted: Option<(Instant, u64)>, len: usize, item: T) -> bool {
         match admitted {
             Some((at, sequence)) => self
                 .queue
@@ -710,6 +772,24 @@ impl<T: Send + 'static> DelayLine<T> {
                 .is_ok(),
             None => false,
         }
+    }
+}
+
+impl<T: Send + AsMut<[u8]> + 'static> DelayLine<T> {
+    /// Like [`push`](Self::push) for a datagram whose bytes the link can reach: one the link
+    /// corrupts (`LinkProfile::corrupt`) gets a bit flipped before it is queued.
+    pub fn push_bytes(&self, mut item: T) -> bool {
+        let len = item.as_mut().len();
+        let (admitted, flip) = {
+            let mut link = self.link.lock().unwrap();
+            let admitted = link.admit(Instant::now(), len);
+            let flip = admitted.and_then(|_| link.corruption(len));
+            (admitted, flip)
+        };
+        if let Some(flip) = flip {
+            flip.apply(item.as_mut());
+        }
+        self.schedule(admitted, len, item)
     }
 }
 
@@ -1131,6 +1211,18 @@ struct Incoming {
     data: Vec<u8>,
 }
 
+impl AsMut<[u8]> for Outgoing {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl AsMut<[u8]> for Incoming {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
 /// QUIC socket whose sent datagrams pass through the uplink and whose received datagrams pass
 /// through the downlink of an emulated path.
 pub struct ImpairedSocket {
@@ -1199,15 +1291,12 @@ async fn read_loop(inner: Arc<dyn AsyncUdpSocket>, downlink: DelayLine<Incoming>
             Ok(count) => {
                 for (meta, buf) in meta.iter().zip(storage.chunks(BUFFER)).take(count) {
                     for datagram in buf[..meta.len].chunks(meta.stride.max(1)) {
-                        downlink.push(
-                            datagram.len(),
-                            Incoming {
-                                addr: meta.addr,
-                                ecn: meta.ecn,
-                                dst_ip: meta.dst_ip,
-                                data: datagram.to_vec(),
-                            },
-                        );
+                        downlink.push_bytes(Incoming {
+                            addr: meta.addr,
+                            ecn: meta.ecn,
+                            dst_ip: meta.dst_ip,
+                            data: datagram.to_vec(),
+                        });
                     }
                 }
             }
@@ -1241,15 +1330,12 @@ impl AsyncUdpSocket for ImpairedSocket {
             .unwrap_or(transmit.contents.len())
             .max(1);
         for datagram in transmit.contents.chunks(segment) {
-            self.uplink.push(
-                datagram.len(),
-                Outgoing {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    src_ip: transmit.src_ip,
-                    data: datagram.to_vec(),
-                },
-            );
+            self.uplink.push_bytes(Outgoing {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                src_ip: transmit.src_ip,
+                data: datagram.to_vec(),
+            });
         }
         Ok(())
     }
@@ -1901,6 +1987,64 @@ mod tests {
         // After the idle period the wheel started afresh instead of stepping through seconds
         // of empty slots.
         assert!(schedule.wheel.slots.len() < 1000);
+    }
+
+    #[test]
+    fn corruption_flips_one_bit_in_the_configured_share_of_datagrams() {
+        let mut link = Link::with_seed(
+            LinkProfile {
+                corrupt: 0.1,
+                ..LinkProfile::default()
+            },
+            9,
+        );
+        let start = Instant::now();
+        let mut corrupted = 0u64;
+        for _ in 0..20_000 {
+            link.admit(start, 1400).expect("lossless");
+            if let Some(flip) = link.corruption(1400) {
+                let mut data = vec![0u8; 1400];
+                flip.apply(&mut data);
+                let ones: u32 = data.iter().map(|byte| byte.count_ones()).sum();
+                assert_eq!(ones, 1, "{flip:?}");
+                corrupted += 1;
+            }
+        }
+        assert_eq!(link.stats().corrupted, corrupted);
+        assert!((1800..2200).contains(&corrupted), "{corrupted}");
+        // Without corruption nothing is drawn: seeded links decide loss as before.
+        let profile = LinkProfile::lossy(0.3);
+        let (mut plain, mut with_check) = (
+            Link::with_seed(profile.clone(), 4),
+            Link::with_seed(profile, 4),
+        );
+        for _ in 0..1000 {
+            let admitted = with_check.admit(start, 100);
+            if admitted.is_some() {
+                assert_eq!(with_check.corruption(100), None);
+            }
+            assert_eq!(plain.admit(start, 100).is_some(), admitted.is_some());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn corrupted_datagrams_are_delivered_changed() {
+        let link = Link::shared(LinkProfile {
+            corrupt: 1.0,
+            ..LinkProfile::default()
+        });
+        let (tx, mut rx) = unbounded_channel();
+        let line = DelayLine::spawn(link.clone(), move |data: Vec<u8>| {
+            let _ = tx.send(data);
+        });
+        assert!(line.push_bytes(vec![0u8; 64]));
+        // `push` cannot reach the bytes and leaves them alone.
+        assert!(line.push(64, vec![0u8; 64]));
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_eq!(first.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+        assert!(second.iter().all(|&b| b == 0));
+        assert_eq!(link.lock().unwrap().stats().corrupted, 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

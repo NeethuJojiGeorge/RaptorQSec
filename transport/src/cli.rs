@@ -326,6 +326,11 @@ struct NetemArgs {
     /// a packet count (e.g. 50pkt) or an outage duration (e.g. 5ms).
     #[arg(long)]
     loss_burst: Option<BurstLength>,
+    /// Probability that a delivered packet has one bit flipped at a random position, in each
+    /// direction (netem's `corrupt`), e.g. 0.01. The data channel's AEAD rejects such packets
+    /// like lost ones; QUIC does the same on the control channel.
+    #[arg(long, default_value_t = 0.0)]
+    corrupt: f64,
     /// Bottleneck rate in each direction in bits/s (e.g. 100M); unlimited if omitted.
     #[arg(long, value_parser = parse_rate)]
     link_rate: Option<u64>,
@@ -357,6 +362,7 @@ impl NetemArgs {
             reorder: !self.no_reorder,
             loss: self.loss,
             loss_burst: self.loss_burst,
+            corrupt: self.corrupt,
             rate_bps: self.link_rate,
             queue_limit: self.queue_limit,
         };
@@ -385,6 +391,9 @@ struct BenchArgs {
     /// Number of transfers to run.
     #[arg(long, default_value_t = 1)]
     repeat: u32,
+    /// Fail a transfer when no data arrives for this long.
+    #[arg(long, default_value = "30s", value_parser = parse_duration)]
+    stall_timeout: Duration,
     #[command(flatten)]
     tuning: SenderTuning,
     #[cfg(feature = "insecure-bench")]
@@ -630,6 +639,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     client_config.impairment = impairment.clone();
     client_config.client_cost = args.netem.client_cost;
     client_config.recv_batch = args.netem.recv_batch;
+    client_config.stall_timeout = args.stall_timeout;
     let client = Client::connect(client_config).await?;
     println!(
         "session {:016x}: {} data channel, {} byte UDP payloads, handshake RTT {}",
@@ -735,9 +745,18 @@ fn print_report(report: &FetchReport) {
 struct EmulationTotals {
     downlink: transport::netem::LinkStats,
     uplink: transport::netem::LinkStats,
+    rejected: u64,
 }
 
 fn print_emulation(client: &Client, totals: &mut EmulationTotals) {
+    let rejected = client.rejected_datagrams();
+    if rejected > totals.rejected {
+        println!(
+            "  client rejected {} datagrams (malformed, replayed or failing authentication)",
+            rejected - totals.rejected
+        );
+    }
+    totals.rejected = rejected;
     let Some((downlink, uplink)) = client.emulation_stats() else {
         return;
     };

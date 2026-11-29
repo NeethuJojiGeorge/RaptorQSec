@@ -77,6 +77,9 @@ pub struct RxShared {
     highest_pn: AtomicU64,
     packets: AtomicU64,
     bytes: AtomicU64,
+    /// Data-channel datagrams dropped before acceptance: malformed header, another session,
+    /// replayed packet number, or failed authentication (corrupted or forged).
+    rejected: AtomicU64,
     reorder_distance: AtomicU64,
     /// Decaying maximum of the reordering distance (decays by 2% per `Stats` interval), sent
     /// with every feedback snapshot.
@@ -107,6 +110,7 @@ impl RxShared {
             highest_pn: AtomicU64::new(0),
             packets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
             reorder_distance: AtomicU64::new(0),
             reorder_recent: AtomicU64::new(0),
             settled: Mutex::new((0, 0)),
@@ -126,6 +130,11 @@ impl RxShared {
     /// Highest authenticated packet number whose symbol has been delivered.
     pub fn highest_pn(&self) -> u64 {
         self.highest_pn.load(Ordering::Acquire)
+    }
+
+    /// Data-channel datagrams rejected so far (see the field).
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 
     /// Recent reordering distance in packets, for feedback snapshots.
@@ -257,14 +266,20 @@ impl RxLoop {
     /// Processes one datagram; `true` if it stored a symbol for decoding.
     fn handle(&mut self, datagram: &mut [u8]) -> bool {
         let shared = &self.shared;
+        // Nothing of a datagram is used before it authenticates: the header is the AEAD's
+        // associated data and the rest is ciphertext, so a corrupted datagram changes no state
+        // (the replay window is only checked here and updated after `open_packet`).
         let Some(header) = Header::decode(datagram) else {
+            shared.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if header.session_id != shared.session_id || !self.replay.check(header.packet_number) {
+            shared.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let datagram_len = datagram.len() as u64;
         let Some(plaintext) = open_packet(&mut self.keys, &header, datagram) else {
+            shared.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if let Some(highest) = self.replay.highest()
@@ -429,7 +444,7 @@ pub fn spawn_rx_thread(
                             &shutdown,
                             "emulator reader",
                             |datagram| {
-                                line.push(datagram.len(), datagram.to_vec());
+                                line.push_bytes(datagram.to_vec());
                                 false
                             },
                         )
@@ -1535,6 +1550,59 @@ mod tests {
         assert_eq!(packets.len(), 3);
         assert_eq!(packets[1].payload_id().encoding_symbol_id(), 0);
         assert_eq!(packets[1].data(), &[1, 2]);
+    }
+
+    #[test]
+    fn a_corrupted_symbol_decodes_to_a_wrong_block_without_panicking() {
+        // Why packets must authenticate before their symbol is stored: raptorq takes a
+        // corrupted symbol like any other and returns wrong data (no panic, no error). The
+        // receive path drops such packets in `open_packet`; this shows what would happen
+        // otherwise (e.g. with the insecure benchmark switch that disables the AEAD).
+        let (layout, data) = two_blocks();
+        for corrupt_esi in [0, layout.block_symbols(0) + 3] {
+            let sink = Arc::new(MemorySink::new(data.len() as u64).unwrap());
+            let transfer = Arc::new(TransferRx::new(
+                1,
+                layout,
+                sink.clone(),
+                None,
+                false,
+                Arc::new(ActiveBudget::new(DEFAULT_MAX_ACTIVE_BYTES)),
+            ));
+            let mut symbol = vec![0u8; usize::from(layout.symbol_size)];
+            for block in 0..layout.num_blocks {
+                let mut padded = vec![0u8; layout.padded_block_len(block)];
+                let bytes = block_data(&layout, &data, block);
+                padded[..bytes.len()].copy_from_slice(&bytes);
+                let encoder = SourceBlockEncoder::new(0, &layout.block_oti(), &padded);
+                let k = layout.block_symbols(block);
+                // Block 0 loses source symbol 1 and gets repair symbols instead.
+                let esis: Vec<u32> = if block == 0 {
+                    (0..k).filter(|&esi| esi != 1).chain(k + 3..k + 5).collect()
+                } else {
+                    (0..k).collect()
+                };
+                for esi in esis {
+                    encoder.encode_symbol_into(esi, &mut symbol);
+                    if block == 0 && esi == corrupt_esi {
+                        symbol[5] ^= 0x10;
+                    }
+                    transfer.on_symbol(block, esi, &symbol);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while transfer.outcome().is_none() {
+                assert!(Instant::now() < deadline, "decoding timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Decoding "succeeded" with a wrong block 0: only a digest would notice.
+            assert_eq!(transfer.outcome(), Some(Ok(())));
+            assert_ne!(
+                sink.take_data().unwrap(),
+                data,
+                "corrupted ESI {corrupt_esi}"
+            );
+        }
     }
 
     #[test]

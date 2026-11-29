@@ -58,6 +58,18 @@ perm_d    = HKDF-Expand(PRK, info("esi permutation", d), 32)
   250k packets/s) checked before and updated after successful
   authentication. Duplicated or replayed packets are discarded (and RaptorQ would ignore
   duplicate ESIs anyway).
+* Corrupted packets: every data packet carries one symbol under its own GCM tag, so integrity
+  is per symbol. Nothing of a datagram is used before it authenticates (parsing the header
+  and checking the replay window read but change nothing); a datagram that fails (bit errors
+  that got past the UDP checksum, truncation, forgery) is dropped and counted
+  (`Client::rejected_datagrams`), and the sender sees it as loss and repairs it like any lost
+  packet. This matters because RaptorQ cannot detect corruption itself: a corrupted source or
+  repair symbol decodes, without an error or a panic, into a wrong block
+  (`a_corrupted_symbol_decodes_to_a_wrong_block_without_panicking` in `client/receiver.rs`).
+  The client emulator's `--corrupt P` flips one bit in a share P of the packets in each
+  direction (also QUIC packets, which QUIC rejects the same way);
+  `corrupted_packets_are_rejected_and_the_object_arrives_intact` and `scripts/bench-corrupt.*`
+  check that corruption costs what the same loss costs.
 * All data packets of a session have the same size; padding of the last block is
   encrypted like any other data.
 * End-to-end verification: per-packet integrity comes from GCM; in addition the server sends
@@ -71,7 +83,10 @@ perm_d    = HKDF-Expand(PRK, info("esi permutation", d), 32)
   commands' `--insecure-*` flags; without the feature they are the constant `false` and the
   code paths compile away. A server started with `--insecure-no-aead` serves every session
   without data-channel protection (the control channel stays TLS-protected and
-  authenticated). Such builds must never carry real traffic.
+  authenticated). Such builds must never carry real traffic. Without the AEAD nothing
+  detects corruption either: corrupted symbols decode into wrong blocks, found only by the
+  end-to-end check (a `random:` object fails with "does not match the expected random
+  stream"), and a corrupted packet number can move the replay window and stall the transfer.
 
 ## Resisting selective dropping
 
@@ -155,5 +170,6 @@ margin.
 * Packet numbers are sent in clear (sequential); QUIC-style header protection could hide
   them but they carry no content information.
 * Packet counts, rates and timing are visible, as with any encrypted transport.
-* AEAD forgery attempts are dropped but not counted against an integrity limit.
+* Packets failing authentication (forgeries or corruption) are dropped and counted on the
+  client (`Client::rejected_datagrams`), but not against an integrity limit.
 * Each session gets a sender thread; there is no limit on sessions per client yet.

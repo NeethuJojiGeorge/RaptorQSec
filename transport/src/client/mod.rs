@@ -179,7 +179,7 @@ impl Binder {
         seal_packet(&mut self.keys, &header, &mut packet);
         match &self.uplink {
             Some(uplink) => {
-                uplink.push(packet.len(), packet);
+                uplink.push_bytes(packet);
             }
             None => {
                 self.socket
@@ -426,6 +426,13 @@ impl Client {
     /// Current round-trip time estimate of the control connection (includes emulated delay).
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    /// Data-channel datagrams rejected before acceptance so far: malformed, of another
+    /// session, replayed, or failing authentication (corrupted or forged). They count as lost
+    /// for the sender and never reach the decoder.
+    pub fn rejected_datagrams(&self) -> u64 {
+        self.rx.rejected()
     }
 
     /// Counters of the emulated (downlink, uplink) directions, if emulation is active.

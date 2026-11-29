@@ -99,7 +99,9 @@ transport bench --size 1G --repeat 3 [--fixed-rate --max-rate 2G] [--block-symbo
 
 Runs server and client in one process on loopback with mutual TLS and prints goodput,
 overhead (`packets sent / source symbols − 1`), observed loss and, with emulation, the
-emulator's per-direction counters and the measured RTT.
+emulator's per-direction counters and the measured RTT; datagrams the client rejected
+(corrupted, replayed or forged) when there are any. `--stall-timeout` (default 30s) fails a
+transfer when no data arrives for that long.
 
 The benchmark scripts exist for Windows (PowerShell) and Linux (bash 4.3+; `scripts/common.sh`
 holds shared helpers). They take the same options, as `-Name` and `--name` respectively:
@@ -108,6 +110,7 @@ holds shared helpers). They take the same options, as `-Name` and `--name` respe
 |---|---|---|
 | `scripts\bench-matrix.ps1` | `scripts/bench-matrix.sh` | `bench` over a matrix of emulated paths |
 | `scripts\bench-crypto.ps1` | `scripts/bench-crypto.sh` | cost of the AEAD and the permutation (below) |
+| `scripts\bench-corrupt.ps1` | `scripts/bench-corrupt.sh` | corrupted packets against the same rate of loss, optionally without the AEAD (below) |
 | `scripts\trace-bench.ps1` | `scripts/trace-bench.sh` | one scenario with the rate-controller and emulator logs, summarized per transfer (diagnosis) |
 | `scripts\remote-server.ps1` | `scripts/remote-server.sh` | server side of a two-machine benchmark |
 | `scripts\remote-bench.ps1` | `scripts/remote-bench.sh` | client side of a two-machine benchmark |
@@ -235,6 +238,22 @@ ends must agree, otherwise the data channel's Bind fails at connect after 10 s (
 received", whose stated causes, blocked UDP or a too large payload, do not apply then). Never
 use such a build for real transfers; normal builds do not have the flags.
 
+### Corrupted packets
+
+`--corrupt P` (emulation, below) flips one bit in a share P of the packets in each direction.
+The data channel's AEAD rejects them before their symbol is used, so they cost what lost
+packets cost; the bench report then shows `client rejected N datagrams` next to the emulator's
+`N corrupted`. `bench-corrupt` compares, interleaved on the same emulated paths (2 and 50 ms
+RTT): no impairment, loss P and corruption P (default 2%), and with an `insecure-bench` build
+corruption P without the AEAD, where nothing detects the corruption: transfers fail (a decoded
+block does not match, or a corrupted packet number stalls the transfer until
+`--stall-timeout`, 5 s in the script), and the table counts the failed sessions:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench-corrupt.ps1 [-Rate 0.02] [-Rounds 3] [-InsecureExe target\insecure\release\transport.exe]
+bash scripts/bench-corrupt.sh [--rate 0.02] [--rounds 3] [--insecure-exe target/insecure/release/transport]
+```
+
 ## Network emulation (netem-like)
 
 `bench` and `get` can emulate a network path inside the client process, similar to Linux
@@ -252,17 +271,20 @@ the emulation is added on top of the real network to a real server.
 | `--no-reorder` | (netem reorders) | Keep packets in order despite jitter |
 | `--loss 0.01` | `loss 1%` | Average loss probability (`--simulate-loss` is an alias) |
 | `--loss-burst 50pkt` / `5ms` | `loss gemodel` | Lose packets in bursts (Gilbert model) with this mean burst length, in packets or as outage duration |
+| `--corrupt 0.01` | `corrupt 1%` | Flip one bit at a random position in this share of the delivered packets (the AEAD and QUIC reject them like lost ones) |
 | `--link-rate 100M` | `rate 100mbit` | Bottleneck rate in bits/s |
 | `--queue-limit 1000` | `limit 1000` | Packets that may wait for the bottleneck before tail drop |
 | `--downlink-only` | netem on one host | Impair only server → client (default: both directions) |
 | `--client-cost 3.5us` | (none) | Extra work (busy waiting) per symbol the client stores: a slower client, so that a sender can overload it. Testing aid; works without emulation too (does not turn it on) |
-| `--recv-batch 8` | as many as fit in 256 KiB (2 with GRO, 32 without on Linux) | Messages per receive call on the client's data socket (each up to 64 coalesced datagrams with GRO); `--recv-batch 32` restores the platform maximum. Testing aid |
+| `--recv-batch 8` | (none) | Messages per receive call on the client's data socket (each up to 64 coalesced datagrams with GRO); default: as many as fit in 256 KiB (2 with GRO, 32 without on Linux); `--recv-batch 32` restores the platform maximum. Testing aid |
 
 Per direction the model is: loss on entry → bottleneck FIFO (serialization at `--link-rate`,
-tail drop beyond `--queue-limit`) → delay + jitter. Unlike netem, `--queue-limit` counts only
-packets waiting for the bottleneck, not packets in the delay stage, so large delay × rate
-products do not cause drops. Timing precision is about 1 ms (the emulator raises the Windows
-timer resolution to 1 ms while active). Duplication and corruption are not emulated.
+tail drop beyond `--queue-limit`) → delay + jitter; an admitted packet is corrupted with
+probability `--corrupt` (counted as `corrupted` in the emulator line, delivered all the same).
+Unlike netem, `--queue-limit` counts only packets waiting for the bottleneck, not packets in
+the delay stage, so large delay × rate products do not cause drops. Timing precision is about
+1 ms (the emulator raises the Windows timer resolution to 1 ms while active). Duplication is
+not emulated.
 
 Datagrams are timestamped when the emulator reads them from the socket, so with emulation the
 client uses one thread that only reads and admits datagrams and another that delivers, decrypts
