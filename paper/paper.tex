@@ -1,0 +1,445 @@
+% Margins: IEEEtran's conference defaults (about 0.68in at the sides and 0.75in at the top on
+% US letter) are below the required 1in. IEEEtran's documented CLASSINPUT hooks set them to 1in;
+% the class rounds the text height to whole lines, so top/bottom edges land within a few
+% hundredths of an inch of 1in (approximately 1in is acceptable).
+\newcommand{\CLASSINPUTinnersidemargin}{1in}
+\newcommand{\CLASSINPUToutersidemargin}{1in}
+\newcommand{\CLASSINPUTtoptextmargin}{1in}
+\newcommand{\CLASSINPUTbottomtextmargin}{1in}
+\documentclass[conference,letterpaper]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{newtxmath}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds,decorations.pathreplacing}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\pn}{\mathit{pn}}
+\newcommand{\sid}{\mathit{sid}}
+\newcommand{\iv}{\mathit{iv}}
+\newcommand{\esi}{\mathit{esi}}
+\newcommand{\fail}{\textbf{$\times$}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\begin{document}
+
+\title{RaptorQSec: Per-Symbol Authenticated Encryption and Keyed Symbol Scheduling for a RaptorQ Transport over UDP}
+
+% Equal contribution; authors are listed alphabetically by last name.
+\author{\IEEEauthorblockN{Rayhan Baig, Chengsong Diao, Neethu Marriam Joji, and Tang-Wei Wang}
+\IEEEauthorblockA{Georgia Institute of Technology, Atlanta, GA, USA\\
+\textit{Equal contribution; authors are listed alphabetically by last name.}}}
+
+\maketitle
+
+\begin{abstract}
+Fountain codes such as RaptorQ (RFC 6330) let a sender stream an object over UDP without retransmitting particular packets, since almost any K symbols of a K-symbol block decode it. This robustness holds only for random loss. A RaptorQ decoder cannot recognize a modified symbol, so one corrupted packet silently yields a wrong block; and because symbol identifiers are sequential and the code structure is public, an on-path adversary can drop exactly the packets that make decoding fail, even over IPsec. We present the defense layer of RaptorQSec, a RaptorQ transport over UDP. Every datagram carries one symbol sealed with AES-GCM under keys exported from an authenticated TLS 1.3 (QUIC) session; transfer, block and symbol identifiers are encrypted; symbols are sent in the order of a keyed Feistel permutation, blocks are interleaved by a CSPRNG, and packets have constant size; and return addresses are validated before data is sent.
+
+We argue that against an adversary controlling every packet, corruption becomes erasure and every drop strategy becomes random loss of the same volume, which the fountain code absorbs. Experiments with 256 MiB transfers on Windows and Linux confirm it: under 2\% bit-flip corruption, the protected transport rejected every corrupted datagram and performed as under 2\% loss, whereas all 24 sessions without packet authentication failed, 18 by silently decoding wrong data. Full protection costs 12.6--14.2\% of goodput on Windows and 14.3--28.2\% on Linux, still delivering 3.5--4.7 and 4.9--6.9 Gbit/s; authenticated encryption dominates the cost, which a per-packet model predicts within 1\% on Windows.
+\end{abstract}
+
+\begin{IEEEkeywords}
+RaptorQ, fountain codes, authenticated encryption, selective dropping, targeted erasures, format-preserving permutation, QUIC
+\end{IEEEkeywords}
+
+% ===========================================================================
+\section{Introduction}
+% ===========================================================================
+
+Fountain codes are an alternative to TCP's in-order retransmission for moving large objects over long or lossy paths~\cite{byers1998fountain}: from the $K$ source symbols of a block, an encoder generates as many encoding symbols as needed, and a receiver recovers the block from almost any $K$ of them~\cite{luby2002lt,shokrollahi2006raptor}. RaptorQ (RFC~6330~\cite{rfc6330}) generates up to $2^{24}$ symbols per block and fails to decode at most once in $10^2$, $10^4$ and $10^6$ attempts with $K$, $K{+}1$ and $K{+}2$ symbols. A sender need not know \emph{which} packets were lost, only \emph{how many}, which makes RaptorQ attractive for application-layer transports over UDP and for FEC in QUIC~\cite{michel2019quicfec,garrido2019rquic,michel2023flec,liu2026bcdir}.
+
+This robustness is a statement about random loss. Against an adversary, two properties of the code become liabilities. First, the decoder cannot detect a modified symbol; RFC~6330 warns that ``even one corrupted packet'' may make the decoded object ``completely corrupted and unusable''~\cite{rfc6330}. Second, the failure bound assumes received symbol identifiers (ESIs) ``chosen independently and uniformly at random''~\cite[\S5.8]{rfc6330}. Real senders number symbols sequentially and the code's equations are public, so Lopes and Neves precomputed erasure patterns that make decoding fail with certainty, often with one or two drops per block, and extended the attack to IPsec-protected traffic by counting packets~\cite{lopes2013inforum,lopes2014sp}. Encryption alone is therefore not enough. A UDP transport must also hide which object and blocks are transferred and must not become a traffic reflector~\cite{rossow2014amplification}.
+
+This paper presents and evaluates the defense layer of RaptorQSec~\cite{raptorqsec}, a RaptorQ transport that moves objects from a server to a client over a UDP data channel controlled through QUIC/TLS~1.3. It rests on two ideas. \emph{Per-symbol authenticated encryption}: each datagram carries one symbol under its own AES-GCM tag, and nothing of a datagram is used before it authenticates, so corruption becomes erasure. \emph{Hiding the code structure}: identifiers are encrypted, each block's ESIs follow a keyed permutation, blocks are interleaved at random, and packets have constant size, so the adversary cannot tell which equation a packet carries. Keys come from the authenticated TLS session, and data goes only to addresses that passed a return-routability check. The design makes precise the countermeasures sketched by Lopes and Neves~\cite{lopes2014sp} while avoiding the pitfalls identified by Falcon codes~\cite{juels2015falcon}: the code stays rateless and standard, and symbol contents are encrypted.
+
+Our contributions are the defense design (Section~\ref{sec:design}); a security analysis against a network adversary, including an argument that drops cannot target the code structure (Section~\ref{sec:analysis}); and an evaluation on Windows and Linux that isolates the cost of each mechanism, shows that integrity protection is indispensable under corruption, and covers eleven emulated paths (Section~\ref{sec:eval}).
+
+% ===========================================================================
+\section{Background and Related Work}\label{sec:background}
+% ===========================================================================
+
+\subsection{RaptorQ in Brief}
+RFC~6330 splits an object into source blocks of $K$ symbols of $T$ bytes~\cite{rfc6330}. The code is systematic: ESIs $0,\dots,K{-}1$ are the source symbols in order and ESIs $\ge K$ are repair symbols. Each encoding symbol is a combination of intermediate symbols chosen by a public tuple generator from the padded block size $K'$ and the symbol's index; the receiver solves the resulting linear system, or simply assembles the block if all source symbols arrived. Each RFC~6330 packet carries a cleartext FEC Payload ID: an 8-bit source block number and a 24-bit ESI~\cite[\S3.2]{rfc6330}. Two properties matter for security: (P1)~the decoder accepts any symbol as a valid equation and cannot detect corruption; (P2)~whether decoding fails depends on \emph{which} ESIs arrive, and the mapping from ESI to equation is public and deterministic.
+
+\subsection{Attacks on Fountain-Coded Delivery}
+\emph{Corruption.} RFC~6330 recommends a signed SHA-256 of the decoded object and packet authentication such as TESLA~\cite{rfc6330,rfc4082}. Krohn et al.\ verify rateless-coded blocks on the fly with homomorphic hashes for peer-to-peer multicast~\cite{krohn2004onthefly}, and Gkantsidis and Rodriguez address pollution in network coding~\cite{gkantsidis2006cooperative}; these serve receivers that cannot share a key with the source, whereas unicast allows a cheap symmetric per-packet MAC.
+
+\emph{Targeted erasures.} Lopes and Neves drop a source symbol and exactly the repair symbols that would replace it until the system becomes rank-deficient~\cite{lopes2013inforum}. With precomputed patterns, the attack succeeded for every tested $K$ without overhead, usually with one or two drops (one drop, 0.5\% loss, for $K{=}200$)~\cite{lopes2014sp}; over IPsec, the adversary counted packets and found block boundaries from encoding pauses. As countermeasures they informally suggested encrypting and randomly reordering symbols, or mapping ESIs through a shared CSPRNG. Juels et al.\ argued that such mitigations are insufficient in general because (R1)~a random permutation undermines ratelessness, (R2)~hiding the input of the public tuple generator leaves the generator predictable, and (R3)~symbol contents can reveal the encoding graph; their Falcon codes build a PRG, encryption and a MAC into an LT code so that any adversarial channel reduces to a random erasure channel~\cite{juels2015falcon}. We pursue that goal at the packet layer around an unmodified RFC~6330 codec and answer R1--R3 in Section~\ref{sec:sel}. Packet hiding against selective jamming follows the same idea in wireless networks~\cite{proano2012packethiding}.
+
+\subsection{Secure Transports and FEC in Transports}
+TLS~1.3~\cite{rfc8446}, QUIC~\cite{rfc9000,rfc9001}, DTLS~1.3~\cite{rfc9147} and IPsec ESP~\cite{rfc4303} protect each packet with an AEAD, derive nonces from packet numbers and reject replays with sliding windows; we reuse these patterns, but encryption alone does not hide a deterministic schedule. FEC extensions of QUIC~\cite{michel2019quicfec,garrido2019rquic,michel2023flec,rfc9265}, including BC-DIR's deadline-aware RaptorQ incremental redundancy for V2X~\cite{liu2026bcdir}, target benign loss; we treat the loss process as adversarial.
+
+% ===========================================================================
+\section{System Overview, Threat Model, and Goals}\label{sec:model}
+% ===========================================================================
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[b]{0.47\textwidth}
+\centering
+\begin{tikzpicture}[font=\footnotesize, >={Stealth[length=1.7mm]},
+  comp/.style={draw, rounded corners=1.5pt, fill=white, align=center, text width=1.95cm, minimum height=0.62cm, inner sep=2pt},
+  lab/.style={font=\scriptsize, align=center}]
+\node[comp] (sq) at (0,1.5) {QUIC + TLS\,1.3};
+\node[comp] (sk) at (0,0.5) {key schedule (exporter, HKDF)};
+\node[comp] (ss) at (0,-0.6) {sender: encode, permute, seal};
+\node[comp] (cq) at (5.3,1.5) {QUIC + TLS\,1.3};
+\node[comp] (ck) at (5.3,0.5) {key schedule (exporter, HKDF)};
+\node[comp] (cr) at (5.3,-0.6) {receiver: open, store, decode};
+\begin{scope}[on background layer]
+\node[draw, rounded corners=3pt, fill=gray!10, inner sep=4pt, fit=(sq)(ss), label={[font=\footnotesize\bfseries]above:Server}] {};
+\node[draw, rounded corners=3pt, fill=gray!10, inner sep=4pt, fit=(cq)(cr), label={[font=\footnotesize\bfseries]above:Client}] {};
+\end{scope}
+\draw[<->, thick] (sq) -- node[lab, above]{control channel} node[lab, below]{auth., requests, feedback} (cq);
+\draw[->] (sq) -- (sk);
+\draw[->] (sk) -- (ss);
+\draw[->] (cq) -- (ck);
+\draw[->] (ck) -- (cr);
+\draw[->, very thick] ([yshift=2pt]ss.east) -- node[lab, above]{data channel (UDP)} ([yshift=2pt]cr.west);
+\draw[<->, dashed] ([yshift=-5pt]ss.east) -- node[lab, below, text width=3cm]{Bind / BindAck\\(return routability)} ([yshift=-5pt]cr.west);
+\end{tikzpicture}\\[1pt]
+{\footnotesize (a) Architecture}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.51\textwidth}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  f/.style={draw, minimum height=0.85cm, align=center, inner sep=1pt},
+  hdr/.style={f, fill=white},
+  enc/.style={f, fill=gray!25},
+  tag/.style={f, fill=gray!55}]
+\node[hdr, minimum width=0.6cm, anchor=west] (v) at (0,0) {v$|$t\\1};
+\node[hdr, minimum width=1.02cm, anchor=west] (s) at (v.east) {session\\ID 8};
+\node[hdr, minimum width=1.02cm, anchor=west] (p) at (s.east) {packet\\no.\ 8};
+\node[enc, minimum width=0.82cm, anchor=west] (t) at (p.east) {transfer\\4};
+\node[enc, minimum width=0.72cm, anchor=west] (b) at (t.east) {block\\4};
+\node[enc, minimum width=0.6cm, anchor=west] (e) at (b.east) {ESI\\4};
+\node[enc, minimum width=1.7cm, anchor=west] (y) at (e.east) {symbol\\$T{=}1352$};
+\node[tag, minimum width=0.66cm, anchor=west] (g) at (y.east) {tag\\16};
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ([yshift=-2pt]v.south west) -- node[below=4pt, align=center]{header = AAD\\(17\,B, cleartext)} ([yshift=-2pt]p.south east);
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ([yshift=-2pt]t.south west) -- node[below=4pt, align=center]{AES-GCM ciphertext\\($12+T$\,B)} ([yshift=-2pt]y.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] ([yshift=2pt]t.north west) -- node[above=4pt]{encrypted payload ID} ([yshift=2pt]e.north east);
+\end{tikzpicture}\\[1pt]
+{\footnotesize (b) Data packet of 1397\,B (field sizes in bytes)}
+\end{minipage}
+\caption{(a) An authenticated QUIC/TLS~1.3 control channel and a UDP data channel whose keys are exported from the TLS session; data flows only to an address validated by the Bind exchange. (b) Each data datagram carries one symbol; only the session ID and packet number are in the clear, and both are authenticated.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Transport Overview}
+Fig.~\ref{fig:arch}(a) shows the architecture. The \emph{control channel} is QUIC with TLS~1.3 only and no 0-RTT~\cite{rfc9000,rfc9001}. The server presents an X.509 certificate; clients authenticate with a client certificate (mutual TLS) and/or a bearer token compared in constant time. Over it, the peers negotiate the AEAD (AES-256-GCM by default, or AES-128-GCM) and the datagram size, the client requests objects, the server accepts with the object layout and its SHA-256, and the client returns feedback as QUIC datagrams~\cite{rfc9221}. The \emph{data channel} carries one symbol per UDP datagram from server to client, plus the Bind exchange.
+
+The remaining mechanisms matter for throughput, not security. Objects are split into blocks of at most 256 source symbols of $T{=}1352$\,B, each an independent RaptorQ source block (\texttt{raptorq} crate~\cite{berner2025raptorq}) named by a 32-bit block ID. The sender keeps up to 512 blocks in flight, tops up shortfalls reported in feedback (every 10\,ms) with fresh repair symbols, and is paced by a BBR-like controller~\cite{cardwell2016bbr}. One sender thread seals and sends all packets of a session, so per-packet cost bounds throughput.
+
+\subsection{Threat Model, Goals, and Challenges}
+We assume a Dolev--Yao network adversary~\cite{dolev1983} on the path, on both channels. It can observe, drop, delay, reorder, duplicate, modify and inject datagrams, spoof addresses and adapt at line rate, and it knows the protocol, implementation and public parameters such as $K$ and $T$. It holds no server key or client credential and cannot break TLS~1.3, AES or SHA-256. Traffic analysis of volume and timing, availability against an adversary that drops everything, compromised endpoints and host side channels are out of scope; authenticated clients are considered only for resource exhaustion.
+
+The goals are: \textbf{G1}~confidentiality of data and metadata (which object, block and symbol a packet carries); \textbf{G2}~per-symbol integrity, so that no forged symbol reaches the decoder and corruption costs no more than loss; \textbf{G3}~replay resistance; \textbf{G4}~selective-drop resistance, i.e., no drop strategy hurts decoding more than random loss of the same volume; \textbf{G5}~no reflection or amplification; and \textbf{G6}~affordable cost at multi-Gbit/s, where the sender has 1--2\,\textmu{}s per packet. The challenges follow from P1 and P2: (C1)~integrity must be checked before decoding; (C2)~even encrypted packets reveal ESIs through their position when symbols are sent in order; (C3)~any secret order must stay rateless, i.e., computable on demand for up to $2^{24}$ ESIs; and (C4)~all of it must fit G6's budget.
+
+% ===========================================================================
+\section{Defense Design}\label{sec:design}
+% ===========================================================================
+
+\subsection{Session Keys Bound to the TLS Session}\label{sec:keys}
+No data-channel key is ever transmitted. The server picks a random 64-bit session ID $\sid$, and both peers export a 32-byte master secret $M$ from the authenticated TLS connection~\cite{rfc5705}\cite[\S7.5]{rfc8446}, with a dedicated exporter label and context $\sid$. $M$ is the pseudo-random key of HKDF-Expand~\cite{rfc5869}:
+\begin{equation}
+\begin{aligned}
+k_{d,e} &= \mathrm{Expand}\big(M, \iota_d(\texttt{key}) \| e, |k|\big),\\
+\iv_{d,e} &= \mathrm{Expand}\big(M, \iota_d(\texttt{iv}) \| e, 12\big),\\
+k^{\pi}_{d} &= \mathrm{Expand}\big(M, \iota_d(\texttt{esi permutation}), 32\big),
+\end{aligned}\label{eq:keys}
+\end{equation}
+where the label $\iota_d(x)$ names the protocol version, the AEAD algorithm, the direction $d \in \{\texttt{s2c}, \texttt{c2s}\}$ and the purpose $x$, and $e = \lfloor \pn / 2^{24} \rfloor$ is the key epoch of packet number $\pn$. The nonce is $\iv_{d,e} \oplus (0^{32} \| \pn)$, as in TLS~1.3 and QUIC. Both sides derive epoch keys on demand, so rekeying needs no signaling; at the 431,000--640,000 packets/s we measure (Section~\ref{sec:cost}), keys change every 26--39\,s. A receiver caches a new epoch's key only after it has authenticated a packet.
+
+\subsection{Per-Symbol Authenticated Encryption}\label{sec:aead}
+In each data packet (Fig.~\ref{fig:arch}(b)), the 17-byte header (version and type, $\sid$, $\pn$) is cleartext and authenticated as associated data, the transfer ID, block ID, ESI and symbol are encrypted, and a 16-byte tag follows: $45+T = 1397$\,B with the default 1400-byte payload budget. Packet numbers come from one atomic counter per session and direction, shared by the sender thread and BindAck generation, so nonces never repeat under a key; reuse would be fatal for GCM~\cite{bock2016nonce}.
+
+Algorithm~\ref{alg:pkt} gives the per-packet procedures. One symbol per datagram makes the integrity granularity one symbol: a rejected datagram is exactly one erasure. The receiver follows a strict \emph{authenticate-before-state} rule: parsing, the session check and the replay check only read state; the replay window, statistics and symbol store change only after the AEAD has opened the packet. The window spans 65,536 packet numbers, as in IPsec and DTLS~\cite{rfc4303,rfc9147}, i.e., 100--150\,ms of reordering at our packet rates. As defense in depth, the client checks the object's SHA-256, received over TLS, after decoding.
+
+\begin{algorithm}[t]
+\caption{Per-packet processing (data packets)}\label{alg:pkt}
+\begin{algorithmic}[1]
+\item[] \textbf{Sender} (state: blocks with budget in admission order; per block $t$, $\beta$, $K$, next index $j$; counter $\pn$)
+\STATE $\beta \leftarrow$ CSPRNG-uniform among the 8 oldest blocks with budget
+\STATE $\esi \leftarrow \pi^{S}_{t,\beta}(j)$ if $j < K$, else $K + \pi^{R}_{t,\beta}\big((j{-}K) \bmod (2^{24}{-}K)\big)$; $j \leftarrow j{+}1$
+\STATE $p \leftarrow \pn{+}{+}$ (atomic); $h \leftarrow (\textsc{Data}, \sid, p)$
+\STATE seal $t \| \beta \| \esi \| \mathrm{Encode}_\beta(\esi)$ in place with $k_{e(p)}$, nonce $\iv_{e(p)} \oplus p$, AAD $h$; append to the send batch
+\item[] \textbf{Receiver} (state: $\sid$, replay window $W$, keys)
+\STATE parse $h = (\mathit{type}, s, p)$; reject if malformed or $s \ne \sid$
+\STATE reject if $p \in W$ or $p$ is older than $W$ (read only)
+\STATE open with $k_{e(p)}$, nonce $\iv_{e(p)} \oplus p$, AAD $h$; reject on failure
+\STATE insert $p$ into $W$; update statistics; store the symbol under $(t, \beta, \esi)$; decode at $K$ symbols, and after a failed attempt with each further symbol
+\STATE \emph{reject}: drop and count the datagram; no other state changes
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Hiding the Code Structure}\label{sec:hide}
+Four measures deny the adversary the information that targeted erasures need.
+
+\emph{Encrypted payload ID.} Unlike RFC~6330's cleartext FEC Payload ID, transfer, block and ESI are inside the ciphertext.
+
+\emph{Keyed ESI order.} Encrypted but sequential ESIs remain predictable from a packet's position, which the IPsec attack exploits~\cite{lopes2014sp}. The $j$-th symbol sent for block $\beta$ of transfer $t$ therefore has
+\begin{equation}
+\esi(j) = \begin{cases} \pi^{S}_{t,\beta}(j), & j < K,\\ K + \pi^{R}_{t,\beta}\big((j-K) \bmod (2^{24}-K)\big), & j \ge K,\end{cases}\label{eq:order}
+\end{equation}
+with keyed permutations $\pi^S$ of $[0, K)$ and $\pi^R$ of $[0, 2^{24}{-}K)$: source symbols are sent exactly once in a secret order, and repair ESIs repeat only after $2^{24}{-}K$ symbols. Each permutation is an alternating Feistel network with the structure of NIST FF1 for radix 2~\cite{nist80038g,lubyrackoff1988}, using XOR instead of modular addition. For domain size $n$, let $w = \max(2, \lceil \log_2 n \rceil)$, $u = \lfloor w/2 \rfloor$ and $v = w - u$; an input splits into halves $L$ ($u$ bits) and $R$ ($v$ bits), and each of $r = 12$ rounds (FF1 uses 10) computes
+\begin{equation}
+(L, R) \leftarrow \big(R,\ L \oplus \mathrm{trunc}_{m_i}\mathrm{AES}_{k^\pi}(i \| \kappa \| n \| t \| \beta \| R)\big),\label{eq:feistel}
+\end{equation}
+with $m_i = u$ in even and $v$ in odd rounds and kind $\kappa \in \{\texttt{S}, \texttt{R}\}$. Binding $n$, $t$, $\beta$ and $\kappa$ into every AES input makes all permutations of a session independent. Cycle walking~\cite{black2002ciphers} repeats the network until the value is below $n$ (under two passes expected, about 1.003 for repair domains). Batches of 32 lanes keep AES-NI pipelined, about 40\,ns per ESI. Any index can be evaluated on demand, so the order is rateless (C3); a stored random order of the repair space would need 64\,MiB per block.
+
+\emph{Random interleaving.} Each packet's block is drawn uniformly by a CSPRNG (ChaCha12, seeded by the OS) from the 8 oldest blocks with remaining budget; blocks returning for top-ups are old and hence among them. Blocks are encoded ahead of need, so no encoding pauses mark block boundaries.
+
+\emph{Uniform packets.} All data packets of a session have the same size, including the padded last block, and the cleartext fields do not depend on content.
+
+\subsection{Address Validation and Amplification}\label{sec:bind}
+Data goes only to an address that proved it receives the session's packets. The client sends an authenticated Bind, padded to the payload size; for an unvalidated source address, the server answers with an encrypted BindAck holding a fresh 16-byte random challenge, never larger than the Bind, at most one per 20\,ms, at most 8 pending, valid for 30\,s. The client echoes the challenge over TLS, and only after a constant-time match does the server send data to that address, as in QUIC's address validation~\cite[\S8]{rfc9000}. A Bind from a new address (NAT rebinding) triggers re-validation.
+
+\subsection{Design Rationale}\label{sec:rationale}
+\emph{Per-symbol MAC rather than only an object hash.} A hash detects corruption only after decoding everything and cannot locate it, so the whole object must be fetched again; a per-symbol tag turns the bad symbol into an erasure costing about one repair symbol, and for unicast AES-GCM (about 0.3\,\textmu{}s per packet) is cheaper than homomorphic hashes~\cite{krohn2004onthefly}. \emph{A dedicated data channel.} QUIC streams would retransmit lost data the fountain code does not need; a dedicated channel lets the sender write header, payload ID and symbol directly into segmentation-offload batches and seal them in place. \emph{Encryption and permutation.} Neither suffices alone: unencrypted permuted ESIs are visible, and encrypted sequential ESIs follow from positions. \emph{Interleaving depth.} Interleaving all in-flight blocks made them exhaust their budgets at once, so the window waited for feedback in waves; 8 blocks keep throughput, but a burst of drops concentrates on at most 8 blocks.
+
+\emph{Ethical considerations.} This is defensive work. All experiments ran on our own machines over loopback with in-process emulation; no third-party network, traffic or system was involved, and no attack tool against deployed systems was built. The switches that disable the AEAD or the permutation exist only to measure their cost, are compiled in only with an off-by-default build feature, and such builds must never carry real traffic.
+
+% ===========================================================================
+\section{Security Analysis}\label{sec:analysis}
+% ===========================================================================
+
+\begin{table*}[t]
+\caption{Threats, Mechanisms, and Residual Risks}\label{tab:threats}
+\centering
+\footnotesize
+\begin{tabular}{@{}L{3.4cm}L{7.2cm}L{4.9cm}@{}}
+\toprule
+\textbf{Threat (goal)} & \textbf{Mechanism} & \textbf{Residual risk}\\
+\midrule
+Eavesdropping (G1) & AES-GCM over transfer, block, ESI, symbol; names only in TLS; keys from TLS exporter & Volume, timing; session ID, packet number\\
+Corruption, forgery, injection (G2) & One symbol per tag; authenticate before any state change; object SHA-256 & Forgery $\le 2^{-121}$ per attempt; no limit\\
+Replay, duplication (G3) & 65,536-packet window, updated after authentication; unique nonces & Packets later than the window are lost\\
+Targeted erasures (G4) & Encrypted payload ID, keyed ESI order, CSPRNG interleaving, constant size & Volume only; bursts hit $\le 8$ blocks\\
+Reflection, amplification (G5) & Authenticated Bind; BindAck $\le$ Bind, $\le 1$ per 20\,ms; challenge echoed over TLS & One BindAck per 20\,ms to a victim\\
+Key reuse, key compromise (G1, G2) & Exporter context $\sid$; labels per direction, algorithm, purpose, epoch; (EC)DHE, no 0-RTT & Compromise of a live endpoint\\
+Control-channel attacks & QUIC/TLS~1.3 with mutual TLS or token & Dropping feedback stops the transfer (DoS)\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:threats} summarizes the analysis.
+
+\subsection{Confidentiality and Integrity (G1, G2)}
+AES-GCM is IND-CPA and INT-CTXT secure while nonces are unique~\cite{mcgrew2004gcm,nist80038d}, which the shared packet counter guarantees. A key protects at most $2^{24}$ packets; even at the largest payload ($<2^{12}$ AES blocks per packet), that is $\sigma \le 2^{36}$ blocks and a confidentiality advantage of about $\sigma^2/2^{129} = 2^{-57}$~\cite{gunther2026aeadlimits}, the margin TLS~1.3 targets~\cite[\S5.5]{rfc8446}; for 1397-byte packets ($\approx$87 blocks) it is about $2^{-68}$. A forgery succeeds with probability about $(\ell{+}1)/2^{128} \approx 2^{-121.5}$ per attempt for $\ell \approx 87$~\cite{mcgrew2004gcm}; $2^{40}$ attempts, two weeks of datagrams at 10\,Gbit/s, succeed with probability below $2^{-81}$, so the missing integrity limit is benign. Per-direction keys prevent reflecting packets back, the exporter context separates sessions, and the algorithm label prevents cross-algorithm reuse. Since $M$ comes from an authenticated TLS~1.3 handshake with ephemeral (EC)DHE, an adversary who cannot break TLS cannot derive any key, and recorded traffic stays protected if long-term keys leak later.
+
+\subsection{Corruption Becomes Erasure (G2)}
+By the authenticate-before-state rule, a datagram influences the receiver if and only if it authenticates. A corrupted or forged datagram is counted and dropped, the sender sees the gap in the receiver's packet-number statistics, and repairs it like any loss; corruption at rate $p$ should cost what loss at rate $p$ costs. Without authentication, two failure modes appear, both observed in Section~\ref{sec:corrupt}: a corrupted symbol decodes, without error, into a wrong block (P1); and a corrupted cleartext packet number advances the replay window, so genuine packets are rejected as old and the session stalls.
+
+\subsection{Selective Dropping (G4)}\label{sec:sel}
+Consider an \emph{ideal} system in which AES-GCM ciphertexts are uniformly random strings of the plaintext length, each keyed permutation is an independent uniformly random permutation, and the CSPRNG is truly random. The real system differs only by these replacements, so any difference in an adversary's success yields a distinguisher against AES-GCM, AES as a PRF, or ChaCha12.
+
+\emph{Proposition 1.} In the ideal system, for every adversary and block, each symbol that reaches the decoder carries an ESI that, conditioned on the adversary's entire view (including earlier ESIs of the block and signals about earlier decoding outcomes), is uniform over the not-yet-sent ESIs of its kind (source or repair).
+
+\emph{Proof sketch.} When deciding whether to deliver a datagram, the adversary sees headers ($\sid$, $\pn$), constant-length ciphertexts, timing and control traffic. Packet numbers are sequential and content-independent; ciphertexts are independent of plaintexts; the sender's schedule depends on feedback reporting how many symbols each block received and whether an attempt failed, i.e., on ESIs only through earlier decoding outcomes, which the conditioning includes; and generating a symbol costs the same for every ESI of a kind. Block $\beta$'s permutation is used for nothing else, so the ESI at a fresh index is, given all earlier images, uniform over the remaining values, and the adversary's decision, a function of its view, is independent of it. The argument holds even if the adversary learns each packet's block and kind (e.g., from timing). $\square$
+
+Hence the decoder's inputs are distributed exactly as under a code-oblivious erasure channel delivering the same numbers of source and repair symbols. The adversary controls \emph{how many} symbols arrive, never \emph{which}, so an attempt fails with the probability seen under random loss, at most about $10^{-2}$, $10^{-4}$ and $10^{-6}$ with $K$, $K{+}1$ and $K{+}2$ symbols~\cite[\S5.8]{rfc6330}, consistent with measurements under random loss~\cite{lopes2013inforum}. After a failure the receiver requests one more symbol and receives a fresh, uniformly random repair symbol, so decoding can be delayed by volume but never denied by choice. With sequential ESIs and no overhead, in contrast, a single chosen drop in a 200-symbol block makes decoding fail with certainty~\cite{lopes2014sp}.
+
+Interleaving and uniform packets counter a different lever: starving one block, e.g., the oldest incomplete one, which limits how far the sender may run ahead. Since a packet belongs to any of the 8 interleaved blocks with equal probability, starving a block requires dropping everything sent while it is active, i.e., an outage, which is treated as loss.
+
+The design answers Falcon's objections~\cite{juels2015falcon}: (R1)~the permutation is evaluated lazily over the whole 24-bit ESI space, so the code stays rateless; (R2)~the tuple generator remains public, but its input, the ESI, is observable neither directly (encrypted) nor through position (keyed order); (R3)~symbols are encrypted, so contents cannot reveal the encoding graph (e.g., degree-one symbols of a known file).
+
+\subsection{Replay, Exhaustion, Reflection (G3, G5)}
+Replays are rejected by the window; forged packets with huge packet numbers can neither advance it nor evict cached epoch keys, since both happen only after authentication. A forged datagram costs the receiver at most one AES-GCM open, and the adversary must send a full datagram per attempt, so receiver work is not amplified. Client memory is bounded (early packets of unregistered transfers: 65,536 + 4,096; blocks in progress: 768\,MiB; control messages: 1\,MiB). Unauthenticated datagrams are never answered; an authenticated Bind, which requires the session keys, elicits at most one BindAck no larger than itself per 20\,ms; replayed Binds hit the replay window; and data flows only to an address that echoed its challenge over TLS. The amplification factor is thus at most one, unlike the UDP protocols abused for amplification~\cite{rossow2014amplification}.
+
+\subsection{Residual Risks and Limitations}\label{sec:resid}
+\emph{Traffic analysis:} packet counts reveal the approximate object size, rates and timing are visible, and the cleartext session ID and sequential packet numbers link datagrams; QUIC-style header protection could hide the latter. \emph{Volume:} dropping at rate $p$ costs a factor $1/(1{-}p)$ in bandwidth plus round trips; a burst hits at most the 8 interleaved blocks and costs top-up round trips, not decoding failure. \emph{Small domains:} Feistel-based format-preserving encryption admits message-recovery attacks on small domains~\cite{bellare2016mr,hoang2018curse}, and the source domain for $K{=}256$ has 8 bits; but these attacks need many known input--output pairs, whereas neither inputs (per-block indices, hidden by interleaving) nor outputs (encrypted ESIs) are observable, and a broken permutation would only re-enable targeted erasures, not affect confidentiality or integrity. \emph{Decoding work:} any loss turns cheap assembly of a block from its source symbols into a full decode, so a few drops can impose disproportionate receiver CPU; one dropped source symbol per block would suffice. Hiding block membership and symbol kind prevents such precise placement, leaving the adversary the cost of random loss, which already makes every block decode once loss is a few percent. \emph{Limits:} authentication failures are counted but not limited, and authenticated clients may open unlimited sessions, each with a sender thread. \emph{Unicast only:} a shared key does not authenticate the source among several receivers; multicast would need TESLA or signatures~\cite{rfc4082}.
+
+% ===========================================================================
+\section{Evaluation}\label{sec:eval}
+% ===========================================================================
+
+\subsection{Methodology}\label{sec:method}
+\emph{Setup.} RaptorQSec is written in Rust (QUIC/TLS via \texttt{quinn}/\texttt{rustls}, AES-GCM via \texttt{ring} with AES-NI, the permutation via the \texttt{aes} crate, coding via \texttt{raptorq}~\cite{berner2025raptorq}); we use AES-256-GCM, $T{=}1352$\,B, 256-symbol blocks, 8 interleaved blocks and a 512-block window. We ran \texttt{transport bench} on a Windows host (Intel Core i7-11850H, 2.5\,GHz) and a Linux host (Intel Core i7-10700K, 3.8\,GHz), each with 8 cores and 16 hardware threads. It runs server and client in one process over loopback and transfers 256\,MiB pseudo-random objects (198,547 source symbols in 776 blocks) that the client regenerates and verifies block by block. A client-side emulator acts on both channels and directions: delay; jitter (independent uniform $\pm 5$\,ms, or correlated with a 20\,ms time constant, which does not reorder); Bernoulli loss or Gilbert outages of 1\,ms mean length; a bottleneck with a queue; and corruption, which flips one random bit in a share of datagrams after they leave the socket, i.e., past any checksum.
+
+\emph{Variants.} A benchmark-only build can disable the AEAD (cleartext with a zero tag, same size) and/or the permutation (natural order), giving \emph{full}, \emph{AEAD only}, \emph{permutation only} and \emph{none}.
+
+\emph{Experiments.} \textbf{E1} (integrity): paths with 2\,ms and 50\,ms RTT, clean, with 2\% loss, or with 2\% corruption (stall timeout 5\,s), under all variants; 3 rounds of 4-transfer sessions. \textbf{E2} (cost): loopback, loopback with 10\% loss, and 50\,ms RTT under all variants; 5 rounds of 3-transfer sessions. \textbf{E3} (paths): eleven scenarios with the normal, fully protected build; one 5-transfer session each. In E1 and E2, configurations alternate within every round, since single runs vary by up to $\pm 10$\%, and we report warm transfers (all but the first of a session, which includes rate-controller startup): $n{=}9$ and $n{=}10$ per cell.
+
+\emph{Metrics.} \emph{Goodput}: object bytes over transfer time. \emph{Beyond~K}: symbols received over source symbols, minus one (sender waste). \emph{Overhead}: packets sent over source symbols, minus one (includes loss). Also observed loss, rejected datagrams, and failed sessions (any error, including an end-to-end mismatch).
+
+\subsection{Integrity Under Corruption (E1)}\label{sec:corrupt}
+
+\begin{table}[t]
+\caption{E1: Warm Goodput (Gbit/s) Without Impairment, With 2\% Loss, and With 2\% Corruption; \fail: All 3 Sessions Failed}\label{tab:corrupt}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lllcccc@{}}
+\toprule
+ & RTT & Impair. & Full & AEAD only & Perm.\ only & None\\
+\midrule
+\multirow{6}{*}{\rotatebox{90}{Windows}} & \multirow{3}{*}{2\,ms} & clean & 4.40 & 4.40 & 4.81 & 5.12\\
+ & & loss & 3.70 & 3.82 & 4.11 & 4.16\\
+ & & corrupt & \textbf{3.62} & \textbf{3.77} & \fail & \fail\\
+\cmidrule(l){2-7}
+ & \multirow{3}{*}{50\,ms} & clean & 4.26 & 4.33 & 4.65 & 4.68\\
+ & & loss & 3.42 & 3.57 & 3.98 & 3.88\\
+ & & corrupt & \textbf{3.41} & \textbf{3.48} & \fail & \fail\\
+\midrule
+\multirow{6}{*}{\rotatebox{90}{Linux}} & \multirow{3}{*}{2\,ms} & clean & 7.04 & 7.57 & 8.30 & 8.79\\
+ & & loss & 5.12 & 5.43 & 5.59 & 5.66\\
+ & & corrupt & \textbf{5.20} & \textbf{5.42} & \fail & \fail\\
+\cmidrule(l){2-7}
+ & \multirow{3}{*}{50\,ms} & clean & 5.65 & 5.95 & 6.69 & 6.97\\
+ & & loss & 4.32 & 4.49 & 4.67 & 4.76\\
+ & & corrupt & \textbf{4.24} & \textbf{4.49} & \fail & \fail\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:corrupt} summarizes 72 sessions per OS.
+
+\emph{With the AEAD, corruption costs what loss costs.} All 24 corrupted sessions with the AEAD (96 transfers) completed with every block verified. Per cell, a transfer rejected 4,057--4,151 datagrams on average, 2.0\% of the roughly 205,000 sent, i.e., every corrupted data packet, and these appear as observed loss of 1.99--2.02\%. Under full protection, goodput with corruption is within $-2.2$\% to $+1.6$\% of goodput with equal loss, inside the run-to-run noise, and the symbols beyond $K$ match (Windows 0.91\% vs.\ 0.89\% at 2\,ms and 1.19\% vs.\ 1.20\% at 50\,ms; Linux 0.95\% vs.\ 0.95\% and 1.33\% vs.\ 1.32\%). The permutation plays no role here; AEAD only behaves the same.
+
+\emph{Without the AEAD, every session failed}: 24 of 24. Eighteen decoded a corrupted symbol into a wrong block without any error and were caught only by the end-to-end comparison (``block $b$ does not match the expected random stream''); six stalled (``no data from the server for 5\,s'') because a corrupted packet number moved the replay window past the genuine packets. These are exactly the two predicted failure modes; which occurs depends on the field the first flipped bit hits. Without either protection, all 12 sessions decoded wrong blocks; with the permutation only, Windows stalled at 50\,ms and Linux at 2\,ms RTT, and the other paths decoded wrong blocks, all three rounds alike. In deployment, the UDP checksum catches many random bit errors, but some pass it~\cite{stone2000crc} and an active adversary recomputes it; the emulator corrupts datagrams past any checksum, modeling exactly these cases.
+
+The impairment itself costs all variants alike: 2\% loss or corruption reduces warm goodput by 13--20\% on Windows and 24--36\% on Linux, because any loss turns cheap source-only assembly into full decoding and requires repair symbols, which take about ten times longer to generate than source symbols.
+
+\subsection{Cost of the Protection (E2)}\label{sec:cost}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=1.5cm},
+  ybar, /pgf/bar width=8.5pt, width=0.49\textwidth, height=4.2cm,
+  ymin=0, ylabel={Warm goodput (Gbit/s)},
+  symbolic x coords={lo,ls,rt}, xtick=data,
+  xticklabels={Loopback, Loopback + 10\% loss, 50\,ms RTT},
+  enlarge x limits=0.2,
+  tick label style={font=\footnotesize}, label style={font=\footnotesize}, title style={font=\footnotesize\bfseries, yshift=-3pt},
+  error bars/y dir=both, error bars/y explicit, error bars/error bar style={black, line width=0.5pt},
+  ymajorgrids, grid style={gray!25}]
+\nextgroupplot[title={Windows (i7-11850H)}, ymax=6.2,
+  legend style={font=\footnotesize, draw=none, legend columns=4, /tikz/every even column/.append style={column sep=8pt}},
+  legend to name=costlegend]
+\addplot[fill=black!80, draw=black] coordinates {(lo,4.66) +- (0,0.14) (ls,3.48) +- (0,0.09) (rt,4.24) +- (0,0.13)};
+\addplot[fill=blue!55, draw=black] coordinates {(lo,4.71) +- (0,0.10) (ls,3.58) +- (0,0.12) (rt,4.62) +- (0,0.37)};
+\addplot[fill=orange!70, draw=black] coordinates {(lo,5.21) +- (0,0.16) (ls,3.83) +- (0,0.16) (rt,4.71) +- (0,0.05)};
+\addplot[fill=white, draw=black] coordinates {(lo,5.43) +- (0,0.28) (ls,3.98) +- (0,0.30) (rt,4.86) +- (0,0.08)};
+\legend{Full (AEAD + permutation), AEAD only, Permutation only, None}
+\nextgroupplot[title={Linux (i7-10700K)}, ymax=11]
+\addplot[fill=black!80, draw=black] coordinates {(lo,6.92) +- (0,0.40) (ls,4.92) +- (0,0.15) (rt,5.66) +- (0,0.17)};
+\addplot[fill=blue!55, draw=black] coordinates {(lo,7.74) +- (0,0.14) (ls,5.16) +- (0,0.13) (rt,5.86) +- (0,0.24)};
+\addplot[fill=orange!70, draw=black] coordinates {(lo,8.65) +- (0,0.36) (ls,5.47) +- (0,0.11) (rt,6.61) +- (0,0.10)};
+\addplot[fill=white, draw=black] coordinates {(lo,9.64) +- (0,0.05) (ls,5.74) +- (0,0.09) (rt,7.02) +- (0,0.12)};
+\end{groupplot}
+\node[anchor=north] at ($(group c1r1.south)!0.5!(group c2r1.south) + (0,-0.55)$) {\pgfplotslegendfromname{costlegend}};
+\end{tikzpicture}
+\caption{E2: Warm goodput of the four variants (mean $\pm$ standard deviation, $n{=}10$ per bar, configurations interleaved over 5 rounds). Unprotected variants send packets of identical size, so differences are CPU cost.}
+\label{fig:cost}
+\end{figure*}
+
+\begin{table}[t]
+\caption{E2: Cost of Full Protection and of Each Component Given the Other (Loss of Warm Goodput); $^\dagger$: Not Significant ($|t| < 3$, Welch)}\label{tab:cost}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+ & Scenario & Full & None & Total & AEAD & Perm.\\
+ & & \multicolumn{2}{c}{(Gbit/s)} & $1{-}\frac{\text{full}}{\text{none}}$ & $1{-}\frac{\text{full}}{\text{perm.}}$ & $1{-}\frac{\text{full}}{\text{AEAD}}$\\
+\midrule
+\multirow{3}{*}{Win.} & Loopback & 4.66 & 5.43 & 14.2\% & 10.6\% & \phantom{0}1.1\%$^\dagger$\\
+ & + 10\% loss & 3.48 & 3.98 & 12.6\% & \phantom{0}9.1\% & \phantom{0}2.8\%$^\dagger$\\
+ & 50\,ms RTT & 4.24 & 4.86 & 12.8\% & 10.0\% & \phantom{0}8.2\%\\
+\midrule
+\multirow{3}{*}{Linux} & Loopback & 6.92 & 9.64 & 28.2\% & 20.0\% & 10.6\%\\
+ & + 10\% loss & 4.92 & 5.74 & 14.3\% & 10.1\% & \phantom{0}4.7\%\\
+ & 50\,ms RTT & 5.66 & 7.02 & 19.4\% & 14.4\% & \phantom{0}3.4\%$^\dagger$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:cost} shows goodput per variant; Table~\ref{tab:cost} derives the costs.
+
+\emph{Total cost.} Full protection costs 12.6--14.2\% of warm goodput on Windows and 14.3--28.2\% on Linux; all differences are significant (Welch's $t$ from 5.0 to 21.3, indicative since warm transfers of a session are not fully independent). The protected transport still delivers 3.5--4.7\,Gbit/s on Windows and 4.9--6.9\,Gbit/s on Linux, sealing 431,000 and 640,000 packets per second on loopback.
+
+\emph{The AEAD dominates.} Adding the AEAD to the permutation-only variant costs 9.1--10.6\% on Windows and 10.1--20.0\% on Linux, significant in all six cells ($t \ge 6.0$); adding the permutation to the AEAD-only variant costs 1.1--8.2\% and 3.4--10.6\%, significant in only three.
+
+\begin{table}[t]
+\caption{E2: Per-Packet Cost Model on Loopback, Predicted vs.\ Observed Warm Goodput (Gbit/s)}\label{tab:model}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+ & $t_0$ & \multicolumn{2}{c}{AEAD only} & \multicolumn{2}{c}{Perm.\ only} & \multicolumn{2}{c}{Full}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(l){7-8}
+ & (\textmu{}s) & pred. & obs. & pred. & obs. & pred. & obs.\\
+\midrule
+Windows & 1.99 & 4.75 & 4.71 & 5.32 & 5.21 & 4.67 & 4.66\\
+Linux & 1.12 & 7.69 & 7.74 & 9.31 & 8.65 & 7.47 & 6.92\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{A per-packet model explains Windows.} With one sender thread as the bottleneck, goodput is inversely proportional to the time per packet, $G = G_0\, t_0 / (t_0 + \Delta)$, where $G_0$ and $t_0$ are the unprotected goodput and time per packet and $\Delta$ is the added per-packet work. Unprotected, the sender achieved 502,000 packets/s on Windows loopback ($t_0 = 1.99$\,\textmu{}s) and 891,000 on Linux ($t_0 = 1.12$\,\textmu{}s). With $\Delta$ taken from the implementation's microbenchmarks~\cite{raptorqsec}, 285\,ns to seal a 1397-byte packet with AES-256-GCM and 40\,ns per permuted ESI, Table~\ref{tab:model} shows that the model predicts every Windows variant within 2.1\% and AEAD only on Linux within 0.7\%. On Linux, however, permutation only and full protection fall 7\% short of the prediction: there, the permutation costs about three times its compute time. A plausible, unverified explanation is memory locality: in natural order, source symbols are copied out of the encoder sequentially, whereas permuted order jumps within each 346\,KB block, which matters more for the faster Linux sender.
+
+\emph{Loss dilutes the cost}: at 10\% loss, repair-symbol generation and decoding add per-packet work, so the fixed cryptographic cost is a smaller share (12.6\% and 14.3\%). On the wire, the only pure security overhead is the 16-byte tag, 1.1\% of a datagram.
+
+\subsection{Protected Transport Across Network Conditions (E3)}\label{sec:matrix}
+
+\begin{table}[t]
+\caption{E3: Fully Protected Transport on Eleven Emulated Paths (Means of 5 Transfers Including the First; W: Windows, L: Linux)}\label{tab:matrix}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.9pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Gbit/s} & \multicolumn{2}{c}{Beyond K (\%)} & \multicolumn{2}{c}{Overhead (\%)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-7}
+RTT (ms), impairment & W & L & W & L & W & L\\
+\midrule
+Loopback & 4.10 & 6.59 & 0.00 & 0.00 & 0.00 & 0.00\\
+50 & 4.00 & 5.03 & 0.00 & 0.00 & 0.00 & 0.00\\
+100, 2\% loss & 3.15 & 3.26 & 1.67 & 1.73 & 3.73 & 3.80\\
+100, 10\% loss & 2.87 & 2.81 & 3.18 & 3.32 & 14.58 & 14.78\\
+50, 2\% in 1\,ms outages & 4.08 & 4.45 & 3.06 & 3.95 & 4.27 & 5.71\\
+50, corr.\ jitter, 2\% loss & 3.33 & 3.79 & 1.25 & 1.33 & 3.30 & 3.43\\
+50, $\pm$5\,ms jitter, 2\% loss & 3.34 & 3.68 & 1.20 & 1.31 & 3.27 & 3.35\\
+\textbf{50, 2\% corruption} & \textbf{3.52} & \textbf{3.86} & \textbf{1.25} & \textbf{1.29} & \textbf{3.31} & \textbf{3.37}\\
+50, 1\,Gbit/s link & 0.87 & 0.88 & 3.18 & 2.93 & 7.08 & 6.65\\
+50, 1\,Gbit/s, 2\% loss & 0.88 & 0.88 & 2.97 & 2.75 & 8.80 & 8.16\\
+50, 2\,Gbit/s, deep queue & 1.72 & 1.72 & 0.79 & 0.90 & 1.42 & 1.71\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In Table~\ref{tab:matrix}, means include each session's first transfer, slowed by rate-controller startup (e.g., 2.45 versus 4.48--4.55\,Gbit/s warm at 50\,ms RTT on Windows). First, corruption is indistinguishable from loss: 1.25--1.29\% of symbols beyond $K$ and 3.31--3.37\% overhead at 2.00--2.01\% observed loss, against 1.20--1.33\% and 3.27--3.43\% under jittered 2\% loss. Second, waste stays low under protection: at 10\% loss the overhead is 14.6--14.8\% against a minimum of $1/0.9 - 1 = 11.1\%$, and 1\,ms outages cost 3.1--4.0\% beyond $K$. Third, the protected receiver always kept up: the emulated receive buffer dropped nothing in any scenario. Behind a 1\,Gbit/s bottleneck, warm transfers deliver 0.90--0.91\,Gbit/s of object data.
+
+\subsection{Limitations of the Evaluation}
+Selective-drop resistance is established analytically, not by running an attacker; reproducing the erasure-pattern search of~\cite{lopes2014sp} for $K{=}256$ against the natural-order variant would quantify it empirically. Server and client shared one host and process over loopback, without NICs, routers or competing traffic. Only two machines were measured, and costs depend on AES-NI. Cells hold 9--10 warm transfers, and corruption flips single random bits, although the AEAD's guarantee does not depend on the error pattern.
+
+% ===========================================================================
+\section{Discussion}\label{sec:discussion}
+% ===========================================================================
+\emph{Implications.} First, coded transports need packet authentication: a corrupted TCP segment is retransmitted, but a fountain decoder ``succeeds'' with wrong data, as 18 of our 24 unauthenticated sessions did. Per-symbol authenticated encryption turns this integrity problem into the erasure problem the code already solves, at no cost in coding efficiency. Second, encryption is necessary but not sufficient: a deterministic schedule leaks the code structure through packet positions, so schedules must be keyed; designers of FEC extensions for QUIC~\cite{michel2019quicfec,michel2023flec,liu2026bcdir} should check whether repair identifiers can be inferred from packet order and timing. Third, the price is moderate and dominated by one AES-GCM operation per packet on one sender thread, which more cores can absorb.
+
+\emph{Future work.} Sharding a session over sender threads with disjoint packet-number ranges, header protection, an integrity limit, per-client session limits, ChaCha20-Poly1305 for CPUs without AES acceleration, TESLA or signatures for multicast, and empirical targeted-erasure attacks against the natural-order and permuted variants.
+
+% ===========================================================================
+\section{Conclusion}
+% ===========================================================================
+Fountain codes are robust against random loss but not against an adversary: one modified symbol silently corrupts a block, and predictable identifiers let an attacker make decoding fail with a handful of drops, even through encryption. RaptorQSec seals each symbol in its own AES-GCM datagram with keys bound to an authenticated TLS~1.3 session, encrypts payload identifiers, schedules symbols with a keyed, rateless permutation and random interleaving, and validates return addresses, reducing corruption to erasure and every drop strategy to random loss of the same volume. It handled 2\% corruption at the cost of 2\% loss, where all unauthenticated sessions failed, at 13--14\% (Windows) and 14--28\% (Linux) of goodput while delivering 3.5--6.9\,Gbit/s.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

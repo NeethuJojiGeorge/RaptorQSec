@@ -1,0 +1,12 @@
+# Track only what is needed to build paper.pdf from source:
+#   pdflatex paper && bibtex paper && pdflatex paper && pdflatex paper
+
+# Ignore everything...
+*
+
+# ...except the LaTeX sources and the IEEE class/style files they need.
+!/.gitignore
+!/paper.tex
+!/references.bib
+!/IEEEtran.cls
+!/IEEEtran.bst
