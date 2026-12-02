@@ -1,0 +1,15 @@
+\begin{frame}{Why Drops Become Random Loss}
+\begin{mybox}
+\small\textbf{Proposition.} With ideal AES-GCM, permutations and CSPRNG, every symbol that reaches the decoder carries an ESI that is \emph{uniform over the not-yet-sent ESIs of its kind}, given everything the adversary has seen.
+\end{mybox}
+\begin{itemize}
+    \item The adversary controls \textbf{how many} symbols of a block arrive, never \textbf{which}
+    \item $\Rightarrow$ decoding fails only as under random loss: $\le 10^{-2}, 10^{-4}, 10^{-6}$ with $K$, $K{+}1$, $K{+}2$ symbols~\cite{rfc6330}
+    \begin{itemize}
+        \item a failed attempt costs one more, fresh repair symbol: \textbf{delayed by volume, never denied by choice}
+        \item vs.\ sequential ESIs: one chosen drop kills a 200-symbol block
+    \end{itemize}
+    \item Answers Falcon's objections: \textbf{R1} lazy permutation keeps ratelessness; \textbf{R2} ESIs are never observable; \textbf{R3} contents are encrypted
+    \item Residual: volume-based loss only; a burst of drops hits at most the 8 interleaved blocks
+\end{itemize}
+\end{frame}

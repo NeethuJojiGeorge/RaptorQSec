@@ -1,0 +1,48 @@
+\begin{frame}{Backup: Cost Decomposition and Per-Packet Model}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\centering
+{\footnotesize Loss of warm goodput ($^\dagger$: Welch $|t| < 3$)\par}
+\vspace{3pt}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+ & Scenario & Full & None & Total & AEAD & Perm.\\
+\midrule
+\multirow{3}{*}{Win.} & Loopback & 4.66 & 5.43 & 14.2\% & 10.6\% & 1.1\%$^\dagger$\\
+ & + 10\% loss & 3.48 & 3.98 & 12.6\% & 9.1\% & 2.8\%$^\dagger$\\
+ & 50\,ms RTT & 4.24 & 4.86 & 12.8\% & 10.0\% & 8.2\%\\
+\midrule
+\multirow{3}{*}{Linux} & Loopback & 6.92 & 9.64 & 28.2\% & 20.0\% & 10.6\%\\
+ & + 10\% loss & 4.92 & 5.74 & 14.3\% & 10.1\% & 4.7\%\\
+ & 50\,ms RTT & 5.66 & 7.02 & 19.4\% & 14.4\% & 3.4\%$^\dagger$\\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}
+{\scriptsize AEAD $= 1 - \text{full}/\text{perm.\ only}$; \ Perm.\ $= 1 - \text{full}/\text{AEAD only}$\par}
+
+\column{0.46\textwidth}
+\centering
+{\footnotesize $G = G_0\, t_0 / (t_0 + \Delta)$, loopback, Gbit/s\par}
+\vspace{3pt}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+ & $t_0$ & \multicolumn{2}{c}{AEAD} & \multicolumn{2}{c}{Perm.} & \multicolumn{2}{c}{Full}\\
+ & (\textmu s) & pred. & obs. & pred. & obs. & pred. & obs.\\
+\midrule
+Win. & 1.99 & 4.75 & 4.71 & 5.32 & 5.21 & 4.67 & 4.66\\
+Linux & 1.12 & 7.69 & 7.74 & 9.31 & 8.65 & 7.47 & 6.92\\
+\bottomrule
+\end{tabular}
+
+\vspace{4pt}
+\begin{itemize}\scriptsize
+    \item $\Delta$: 285\,ns AES-256-GCM seal, 40\,ns per permuted ESI (microbenchmarks)
+    \item Linux: permutation costs $\approx 3\times$ its compute; hypothesis: memory locality of copying source symbols in permuted order (unverified)
+\end{itemize}
+\end{columns}
+\end{frame}

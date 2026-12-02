@@ -1,0 +1,143 @@
+\documentclass[18pt,aspectratio=169]{beamer}
+
+\input{includes} % \include should only be used before \documentclass
+
+% Set to 1 to activate  \conditionaluncover and \conditionalpause animation
+% macros defined below, which will simulate "appear-on-click" animations
+% with extra PDF pages.
+\def\doanimations{1}
+
+% Set to 1 to include bibliography
+\def\includebib{1}
+
+\usepackage{xcolor}
+\usepackage{pifont}
+\usepackage{changepage}
+\usepackage{numprint}
+\usepackage{latexcolors}
+\usepackage{tikz}
+\usetikzlibrary{plotmarks}
+\usetikzlibrary{shapes.symbols}
+\usepackage[normalem]{ulem}
+\usepackage{soul}
+\usepackage{svg}
+\usepackage{xparse}
+\usepackage{tcolorbox}
+\newtcolorbox{mybox}{fontupper=\footnotesize}
+\usepackage{appendixnumberbeamer}
+\usepackage{multirow}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+
+\ifnum\includebib=1
+\usepackage[backend=bibtex,style=numeric]{biblatex}
+\bibliography{presentation}
+\renewcommand*{\bibfont}{\footnotesize}
+\fi
+
+\makeatletter
+\let\oldquote\quote
+\let\endoldquote\endquote
+
+\AtBeginSection[]{
+	\begin{frame}
+		\vfill
+		\centering
+		\begin{beamercolorbox}[sep=8pt,center,shadow=true,rounded=true]{title}
+			\usebeamerfont{title}\insertsectionhead\par%
+		\end{beamercolorbox}
+		\vfill
+	\end{frame}
+}
+
+\RenewDocumentEnvironment{quote}{om}
+{\oldquote}
+{\par\nobreak\smallskip
+	\hfill(#2\IfValueT{#1}{~---~#1})\endoldquote}
+
+\usepgfplotslibrary{dateplot}
+
+\ifnum\doanimations=1
+\newcommand{\conditionaluncover}[2]{\uncover<#1->{#2}}
+\newcommand{\conditionalpause}{\pause}
+\else
+\newcommand{\conditionaluncover}[2]{#2}
+\newcommand{\conditionalpause}{}
+\fi
+
+\setbeamercolor{footlinecolor}{bg=black!70,fg=white}
+
+\newcommand\mytext{some text}
+
+
+\setbeamercolor{gray}{fg=gray}
+
+\setbeamertemplate{footline}
+{%
+	\begin{beamercolorbox}[ht=2.5ex,dp=1.125ex,%
+		leftskip=.3cm,rightskip=.3cm plus1fil]{gray}
+		\leavevmode{\usebeamerfont{author in head/foot}%
+			Rayhan Baig, Chengsong Diao, Neethu Marriam Joji, Tang-Wei Wang}
+		\hfill%
+		{\insertframenumber/\inserttotalframenumber}%
+	\end{beamercolorbox}%
+}
+
+
+\newcommand{\todo}[1]{{\darkred \textbf{TODO:} {#1}}}
+
+% Shared marks for tables.
+\newcommand{\failmark}{{\darkred\ding{55}}}
+\newcommand{\okmark}{{\darkgreen\ding{51}}}
+
+\title{{\huge RaptorQSec}}
+\subtitle{\large Per-Symbol Authenticated Encryption and Keyed Symbol Scheduling\\for a RaptorQ Transport over UDP}
+
+\author{Rayhan Baig\inst{*}, Chengsong Diao\inst{*}, Neethu Marriam Joji\inst{*}, Tang-Wei Wang\inst{*}}
+
+% Authors
+% Affiliations
+\institute{\inst{*}Georgia Tech}
+
+\date{December 2026}
+
+\begin{document}
+
+{
+	\setbeamertemplate{footline}{} 
+	\begin{frame}
+		\maketitle
+	\end{frame}
+}
+\addtocounter{framenumber}{-1}
+
+\input{main/inputs}
+
+\appendix
+
+\input{main/backup}
+
+\ifnum\includebib=1
+
+{
+	\setbeamertemplate{footline}{} 
+	\setbeamercolor{background canvas}{bg=black}
+	\color{white}
+	\begin{frame}
+		\begin{center}
+			{\huge REFERENCES}
+		\end{center}
+	\end{frame}
+}
+\addtocounter{framenumber}{-1}
+
+\begin{frame}[allowframebreaks]
+	\frametitle{References}
+	\printbibliography
+\end{frame}
+
+\fi
+
+\end{document}

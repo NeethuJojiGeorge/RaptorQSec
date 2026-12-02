@@ -1,0 +1,39 @@
+\begin{frame}{E1: Integrity Under 2\% Corruption}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\centering
+{\footnotesize Warm goodput (Gbit/s); \failmark: all 3 sessions failed\par}
+\vspace{3pt}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+ & & \multicolumn{1}{c}{loss} & \multicolumn{4}{c}{2\% corruption}\\
+\cmidrule(lr){3-3}\cmidrule(l){4-7}
+ & RTT & full & full & AEAD & perm. & none\\
+\midrule
+\multirow{2}{*}{Win.} & 2\,ms & 3.70 & \textbf{3.62} & 3.77 & \failmark & \failmark\\
+ & 50\,ms & 3.42 & \textbf{3.41} & 3.48 & \failmark & \failmark\\
+\midrule
+\multirow{2}{*}{Linux} & 2\,ms & 5.12 & \textbf{5.20} & 5.42 & \failmark & \failmark\\
+ & 50\,ms & 4.32 & \textbf{4.24} & 4.49 & \failmark & \failmark\\
+\bottomrule
+\end{tabular}
+
+\column{0.48\textwidth}
+\begin{itemize}\small
+    \item \textbf{With the AEAD}: all 24 corrupted sessions verified
+    \begin{itemize}
+        \item $\approx$4,100 datagrams rejected per transfer: \emph{every} corrupted one (2.0\%)
+        \item goodput within $-2.2$\% to $+1.6$\% of 2\% loss
+    \end{itemize}
+    \item \textbf{Without it}: \textbf{24 of 24} sessions failed
+    \begin{itemize}
+        \item 18 \emph{silently} decoded a wrong block
+        \item 6 stalled: a corrupted packet number pushed the replay window ahead
+    \end{itemize}
+\end{itemize}
+\end{columns}
+\vspace{6pt}
+\begin{mybox}\centering \textbf{Corruption becomes erasure}: 2\% corruption costs exactly what 2\% loss costs.\end{mybox}
+\end{frame}

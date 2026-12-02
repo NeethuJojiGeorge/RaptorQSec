@@ -1,0 +1,22 @@
+\begin{frame}{Conclusion}
+
+\begin{itemize}
+    \item \textbf{Problem}: RaptorQ is robust to \emph{random} loss, not to an adversary
+    \begin{itemize}
+        \item one modified symbol silently corrupts a block
+        \item predictable symbol IDs let a few chosen drops break decoding, even over encryption
+    \end{itemize}
+
+    \item \textbf{Defense}: per-symbol AEAD + keyed, rateless symbol scheduling + TLS-bound keys + address validation
+
+    \item \textbf{Results}
+    \begin{itemize}
+        \item corruption $\to$ erasure: 2\% corruption costs what 2\% loss costs; all 24 unauthenticated sessions failed
+        \item drops $\to$ random loss (analysis)
+        \item cost: 13--14\% (Windows), 14--28\% (Linux) of goodput; 3.5--6.9\,Gbit/s
+    \end{itemize}
+
+    \item \textbf{Takeaway}: make adversarial loss look random, and the fountain code does the rest
+\end{itemize}
+
+\end{frame}

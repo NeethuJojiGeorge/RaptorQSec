@@ -1,0 +1,18 @@
+\begin{frame}{Backup: Threats, Mechanisms, Residual Risks}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}L{3.0cm}L{6.3cm}L{4.0cm}@{}}
+\toprule
+\textbf{Threat (goal)} & \textbf{Mechanism} & \textbf{Residual risk}\\
+\midrule
+Eavesdropping (G1) & AES-GCM over transfer, block, ESI, symbol; object names only in TLS; keys from TLS exporter & Volume, timing; session ID, packet number\\
+Corruption, forgery (G2) & One symbol per tag; authenticate before any state change; object SHA-256 & Forgery $\le 2^{-121}$ per attempt\\
+Replay (G3) & 65,536-packet window, updated only after authentication; unique nonces & Packets later than the window are lost\\
+Targeted erasures (G4) & Encrypted payload ID, keyed ESI order, CSPRNG interleaving, constant size & Volume only; bursts hit $\le 8$ blocks\\
+Reflection, amplification (G5) & Authenticated Bind; BindAck $\le$ Bind, $\le 1$ per 20\,ms; challenge echoed over TLS & One BindAck per 20\,ms to a victim\\
+Key reuse or compromise & Exporter context = session ID; labels per direction, algorithm, purpose, epoch; (EC)DHE, no 0-RTT & Compromise of a live endpoint\\
+Control channel & QUIC/TLS 1.3 with mutual TLS or token & Dropping feedback stops the transfer (DoS)\\
+\bottomrule
+\end{tabular}
+\end{frame}

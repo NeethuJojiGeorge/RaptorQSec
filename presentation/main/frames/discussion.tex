@@ -1,0 +1,29 @@
+\begin{frame}{Implications, Limitations, Future Work}
+\begin{columns}[T]
+\column{0.34\textwidth}
+\textbf{Implications}
+\begin{itemize}\small
+    \item Coded transports \textbf{need per-packet authentication}: a fountain decoder ``succeeds'' with wrong data
+    \item \textbf{Encrypted $\neq$ unpredictable}: symbol schedules must be keyed; worth checking FEC-in-QUIC designs~\cite{michel2019quicfec,liu2026bcdir}
+    \item Cost $\approx$ one AES-GCM per packet $\Rightarrow$ scales with cores
+\end{itemize}
+
+\column{0.32\textwidth}
+\textbf{Limitations}
+\begin{itemize}\small
+    \item Drop resistance shown \emph{analytically}, not by running the attack
+    \item One host, emulated paths, two machines
+    \item Traffic analysis: volume, timing, cleartext session ID / packet number
+    \item No integrity limit; unicast only
+\end{itemize}
+
+\column{0.32\textwidth}
+\textbf{Future work}
+\begin{itemize}\small
+    \item Run the Lopes--Neves attack against natural vs.\ keyed order
+    \item Multi-threaded sender
+    \item Packet-number header protection
+    \item ChaCha20-Poly1305; multicast with TESLA or signatures
+\end{itemize}
+\end{columns}
+\end{frame}

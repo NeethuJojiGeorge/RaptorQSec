@@ -1,0 +1,41 @@
+\begin{frame}{Fountain Codes over UDP: Robust to Loss, Not to Attackers}
+\begin{columns}[c]
+\column{0.54\textwidth}
+\begin{itemize}
+    \item \textbf{RaptorQ} (RFC 6330)~\cite{rfc6330}: a block of $K$ source symbols $\to$ up to $2^{24}$ encoding symbols
+    \item Almost \emph{any} $K$ received symbols decode the block
+    \begin{itemize}
+        \item sender only needs \emph{how many} were lost, not \emph{which}
+        \item bulk transfer over UDP; FEC for QUIC
+    \end{itemize}
+    \medskip
+    \item But it is designed for \textbf{random} loss:
+    \begin{itemize}
+        \item \textbf{P1}: a modified symbol is undetectable $\Rightarrow$ wrong block, \emph{silently}
+        \item \textbf{P2}: failure depends on \emph{which} symbols arrive; IDs are sequential and the equations public
+    \end{itemize}
+\end{itemize}
+
+\column{0.44\textwidth}
+\centering
+\begin{tikzpicture}[font=\scriptsize, >={Stealth[length=1.6mm]},
+  sym/.style={draw, minimum width=0.62cm, minimum height=0.46cm, inner sep=0pt},
+  src/.style={sym, fill=blue!15}, rep/.style={sym, fill=orange!30}]
+  % source block
+  \foreach \i/\l in {0/0, 1/1, 2/2, 3/$\cdots$, 4/$K{-}1$}
+    \node[src] (s\i) at (\i*0.66, 0) {\l};
+  \node[anchor=south] at ($(s0.north)!0.5!(s4.north)$) {source block ($K$ symbols)};
+  \draw[->] (1.32,-0.33) -- node[right]{encode} (1.32,-0.9);
+  % encoded stream with losses: source symbols, then repair symbols
+  \foreach \i/\l/\s in {0/0/src, 1/1/src, 2/$\cdots$/src, 3/$K$/rep, 4/$K{+}1$/rep, 5/$\cdots$/rep}
+    \node[\s] (e\i) at (\i*0.66-0.33, -1.25) {\l};
+  \foreach \i in {1, 3}
+    \draw[red!70!black, thick] (e\i.south west) -- (e\i.north east) (e\i.north west) -- (e\i.south east);
+  \draw[->] (1.32,-1.6) -- node[right, align=left]{any $\approx K$ arrive\\(which ones: irrelevant)} (1.32,-2.2);
+  \node[draw, rounded corners=2pt, fill=green!12, minimum width=2.2cm] at (1.32,-2.55) {block decoded \okmark};
+  % adversary
+  \node[draw, rounded corners=2pt, fill=red!10, text width=4.0cm, align=center] at (1.32,-3.45)
+    {\textbf{Adversary}: corrupt one symbol, or drop \emph{exactly the right} few $\Rightarrow$ block lost};
+\end{tikzpicture}
+\end{columns}
+\end{frame}

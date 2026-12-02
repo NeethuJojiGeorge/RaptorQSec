@@ -1,0 +1,22 @@
+# Track only the slide sources needed to build presentation.pdf, plus the talk's text files:
+#   pdflatex presentation && bibtex presentation && pdflatex presentation && pdflatex presentation
+# Everything else (build outputs and intermediate files, including presentation.pdf) is ignored.
+
+# Ignore everything...
+*
+
+# ...except the Beamer sources (re-include directories so git can descend into them)...
+!/.gitignore
+!/presentation.tex
+!/includes.tex
+!/presentation.bib
+!/main/
+!/main/header.tex
+!/main/inputs.tex
+!/main/backup.tex
+!/main/frames/
+!/main/frames/*.tex
+
+# ...and the talk transcript and the prepared Q&A.
+!/transcript.txt
+!/questions_and_answers.txt

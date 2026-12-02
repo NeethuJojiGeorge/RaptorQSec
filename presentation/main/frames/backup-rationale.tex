@@ -1,0 +1,10 @@
+\begin{frame}{Backup: Design Rationale}
+\begin{itemize}\footnotesize
+    \item \textbf{Why a MAC per symbol, not only an object hash?} A hash detects corruption only after decoding everything and cannot locate it $\Rightarrow$ refetch the whole object. A per-symbol tag turns it into one erasure ($\approx$ one extra repair symbol).
+    \item \textbf{Why not carry symbols in QUIC streams?} Streams retransmit lost data the fountain code does not need. A dedicated channel seals packets in place into segmentation-offload batches, reusing QUIC/DTLS patterns (packet-number nonces, epochs, replay windows).
+    \item \textbf{Why both encryption and a keyed order?} Unencrypted permuted ESIs are visible; encrypted sequential ESIs follow from packet positions.
+    \item \textbf{Why a Feistel permutation, not a stored random order?} Storing an order of the $2^{24}$ repair space needs 64\,MiB per block; the Feistel network evaluates any index on demand (rateless).
+    \item \textbf{Why 8 interleaved blocks?} Interleaving all in-flight blocks made them exhaust their budgets together, so the window waited for feedback in waves; the price: a burst concentrates on $\le 8$ blocks.
+    \item \textbf{Small-domain FPE attacks}~\cite{bellare2016mr} need many known input/output pairs; here the inputs (per-block indices) and outputs (encrypted ESIs) are both hidden.
+\end{itemize}
+\end{frame}

@@ -1,0 +1,186 @@
+RaptorQSec: Per-Symbol Authenticated Encryption and Keyed Symbol Scheduling
+for a RaptorQ Transport over UDP
+Presentation transcript (9-minute slot; spoken text is 1,192 words, about 8:30 at 140 words
+per minute, leaving about 30 seconds for slide changes and hand-offs)
+
+Speakers (equal contribution, alphabetical order):
+  Rayhan Baig          Title, Motivation, Prior Work, Threat Model, Architecture   ~2:27
+  Chengsong Diao       Defense 1, Defense 2, Why Drops Become Random Loss          ~2:15
+  Neethu Marriam Joji  Methodology, E1 (corruption), E2 (cost)                     ~2:00
+  Tang-Wei Wang        E3 (network paths), Discussion, Conclusion                  ~1:48
+
+Section timing (requirement's suggested allocation in parentheses):
+  Title + Introduction/Background   0:00 - 1:28  (~1 min)
+  Approach                          1:28 - 4:43  (~3 min)
+  Results                           4:43 - 7:13  (~3 min)
+  Discussion + Conclusion           7:13 - 8:31  (~2 min)
+
+Notes:
+  - "Slide n/13" is the number in the slide footer; "PDF p." is the page in presentation.pdf.
+  - Black section-divider slides (PDF pp. 2, 5, 11, 16) are clicked through without speaking.
+  - Hand-offs are written into the script so the next speaker can start immediately.
+  - Times assume about 140 words per minute. Rehearse with a timer; if running long, the
+    lines marked [optional] can be dropped.
+  - Backup slides (after "Thank You! Questions?") are for Q&A only; see
+    questions_and_answers.txt.
+
+
+==============================================================================================
+PDF p.1  Title slide                                   Rayhan Baig            0:00 - 0:10
+==============================================================================================
+Hi everyone. We are Rayhan, Chengsong, Neethu and Tang-Wei, and our project is RaptorQSec:
+a security layer for a RaptorQ fountain-code transport over UDP.
+
+[click through section divider "Background & Motivation"]
+
+==============================================================================================
+PDF p.3  Slide 1/13  Fountain Codes over UDP:          Rayhan Baig            0:10 - 0:51
+         Robust to Loss, Not to Attackers
+==============================================================================================
+RaptorQ is a fountain code standardized in RFC 6330. From a block of K source symbols, the
+sender can generate up to sixteen million encoding symbols, and the receiver rebuilds the
+block from almost any K of them. So the sender only needs to know how many packets were lost,
+not which, which is great for bulk transfer over UDP.
+
+But that assumes random loss. A modified symbol is undetectable, so one corrupted packet
+silently gives a wrong block. And failure depends on which symbols arrive, while symbol IDs
+are sequential and the equations public.
+
+==============================================================================================
+PDF p.4  Slide 2/13  Prior Work: Targeted Erasures      Rayhan Baig            0:51 - 1:28
+         Break RaptorQ
+==============================================================================================
+Lopes and Neves turned this into an attack. Knowing the public equations, an attacker can
+precompute which packets to drop so that the decoder's linear system becomes rank-deficient.
+Often a single drop per block is enough, and it even works over IPsec, just by counting
+packets. Falcon codes later showed that ad hoc fixes, like simply encrypting and shuffling,
+can fail, but Falcon replaces the code itself. Our goal is a defense layer around an
+unmodified, standard RaptorQ codec that turns any adversary into random loss.
+
+[click through section divider "Our Defense"]
+
+==============================================================================================
+PDF p.6  Slide 3/13  Threat Model and Goals             Rayhan Baig            1:28 - 1:54
+==============================================================================================
+Our adversary sits on the network path, on both channels. It can observe, drop, reorder,
+modify, inject and spoof packets, and it knows the protocol and all public parameters, but it
+cannot break TLS or AES. Our goals are confidentiality of data and metadata, per-symbol
+integrity, replay resistance, resistance to selective dropping, no amplification, and all of
+that at multi-gigabit speed.
+
+==============================================================================================
+PDF p.7  Slide 4/13  Architecture and Keys              Rayhan Baig            1:54 - 2:27
+==============================================================================================
+A QUIC connection with TLS 1.3 is the control channel; it authenticates both sides and
+carries requests and feedback. Data flows over a separate UDP channel, one symbol per
+datagram. Keys are never sent: both sides derive them from the TLS session, per direction and
+epoch, plus a permutation key. And data goes only to an address that echoed a challenge over
+TLS, so the server cannot be an amplifier. Chengsong will now explain our two core defenses.
+
+==============================================================================================
+PDF p.8  Slide 5/13  Defense 1: Per-Symbol              Chengsong Diao         2:27 - 3:12
+         Authenticated Encryption
+==============================================================================================
+Thanks, Rayhan. Defense one is per-symbol authenticated encryption. Every datagram carries
+exactly one symbol. The 17-byte header, with the session ID and packet number, is in clear
+but authenticated; the transfer, block and symbol IDs and the symbol itself are encrypted with
+AES-GCM. Because each symbol has its own tag, a corrupted or forged packet is simply rejected,
+which is exactly one erasure, and repairing erasures is what a fountain code does best. The
+receiver follows a strict rule: nothing changes state before a packet authenticates, not even
+the replay window. And nonces come from a single packet counter, so they never repeat.
+
+==============================================================================================
+PDF p.9  Slide 6/13  Defense 2: Hiding the Code         Chengsong Diao         3:12 - 4:02
+         Structure
+==============================================================================================
+Defense two hides the code structure. Encryption alone is not enough: if symbols go out in
+order, as in the top row, a packet's position still reveals its ID. So, first, the IDs are
+encrypted. Second, each block's symbols are sent in a secret order, given by a keyed
+permutation: an FF1-style Feistel network with AES as the round function. We can evaluate it
+at any index on demand, so the code stays rateless, and it costs about 40 nanoseconds per
+symbol. Third, each packet's block is picked at random among eight blocks, and all packets
+have the same size. So on the wire, the attacker sees only the middle row: identical boxes
+with nothing to target.
+
+==============================================================================================
+PDF p.10 Slide 7/13  Why Drops Become Random Loss       Chengsong Diao         4:02 - 4:43
+==============================================================================================
+Why does this work? We show that, with ideal cryptography, every symbol that reaches the
+decoder has an ID that is uniformly random among the IDs not yet sent, whatever the attacker
+has seen. So the attacker controls how many symbols arrive, but never which ones. Decoding
+then fails only as under random loss, at most once in a hundred with exactly K symbols, and a
+failure just costs one more fresh repair symbol. Dropping can delay decoding, but never deny
+it. This also answers all three of Falcon's objections. Neethu will now present our
+evaluation.
+
+[click through section divider "Evaluation"]
+
+==============================================================================================
+PDF p.12 Slide 8/13  Evaluation Methodology             Neethu Marriam Joji    4:43 - 5:18
+==============================================================================================
+Thank you. We implemented everything in Rust and measured on a Windows and a Linux machine.
+Each run transfers 256-megabyte objects that the client verifies block by block, through an
+emulator that adds delay, jitter, loss, outages and bit-flip corruption. To isolate each
+defense, a benchmark-only build can switch off the encryption, the permutation, or both. We
+alternated configurations in rounds to cancel machine noise. Experiment one tests integrity,
+experiment two the cost of each mechanism, and experiment three eleven network conditions.
+
+==============================================================================================
+PDF p.13 Slide 9/13  E1: Integrity Under 2% Corruption  Neethu Marriam Joji    5:18 - 6:01
+==============================================================================================
+Experiment one asks what corruption does. We flipped one bit in two percent of the packets.
+With authenticated encryption, every session completed and was verified. Each transfer
+rejected about 4,100 datagrams, exactly the two percent that were corrupted, and goodput was
+within about two percent of plain two-percent loss. Without packet authentication, all 24
+sessions failed. Eighteen decoded a corrupted symbol into a wrong block without any error,
+caught only by our end-to-end check. The other six stalled, because a corrupted packet number
+pushed the replay window ahead. So authentication turns corruption into erasure; without it, a
+fountain code fails silently.
+
+==============================================================================================
+PDF p.14 Slide 10/13 E2: Cost of the Protection         Neethu Marriam Joji    6:01 - 6:43
+==============================================================================================
+Experiment two measures the cost. Black bars are full protection, white bars none. Full
+protection costs 12.6 to 14.2 percent of goodput on Windows, and 14.3 to 28.2 percent on
+Linux, where the unprotected sender is faster. We still deliver 3.5 to 4.7 gigabits per second
+on Windows and 4.9 to 6.9 on Linux. Most of the cost is AES-GCM; the permutation adds less,
+and is significant in only three of six cases. [optional: A simple per-packet model, adding
+285 nanoseconds to seal and 40 to permute, predicts the Windows results within about two
+percent.] Tang-Wei will wrap up.
+
+==============================================================================================
+PDF p.15 Slide 11/13 E3: Protected Transport Across     Tang-Wei Wang          6:43 - 7:13
+         Network Conditions
+==============================================================================================
+Thanks, Neethu. Experiment three runs the fully protected transport over eleven emulated
+paths, with loss, outages, jitter and bottlenecks; six are shown here. The key row is the bold
+one: with two percent corruption, the waste and overhead match two percent loss. Even at ten percent loss, overhead stays at 14.6 to 14.8 percent, close to
+the 11.1 percent minimum, and the receiver never fell behind in any scenario.
+
+[click through section divider "Discussion & Conclusion"]
+
+==============================================================================================
+PDF p.17 Slide 12/13 Implications, Limitations,         Tang-Wei Wang          7:13 - 8:06
+         Future Work
+==============================================================================================
+What does this mean? First, coded transports need per-packet authentication. TCP would
+retransmit a corrupted segment, but a fountain decoder happily succeeds with wrong data, as 18
+of our sessions showed. Second, encryption is not unpredictability: if symbols follow a fixed
+order, the code structure leaks through packet positions, which is worth checking in FEC
+extensions for QUIC too. Third, the cost is about one AES-GCM per packet, which more cores can
+absorb.
+
+Our limitations: we showed drop resistance analytically, not by running the attack; we
+measured on one host with emulated paths; traffic volume and timing stay visible; and the
+design is unicast only. Next, we want to run the Lopes-Neves attack against both symbol
+orders, parallelize the sender, and protect packet numbers.
+
+==============================================================================================
+PDF p.18 Slide 13/13 Conclusion                         Tang-Wei Wang          8:06 - 8:31
+==============================================================================================
+To conclude: RaptorQ is robust to random loss, not to attackers. With per-symbol encryption
+and a keyed, rateless symbol order, corruption becomes erasure and selective dropping becomes
+random loss, for 13 to 28 percent of goodput. In short: make adversarial loss look random, and
+the fountain code does the rest. Thank you, we are happy to take questions.
+
+[advance to "Thank You! Questions?" (PDF p.19)]

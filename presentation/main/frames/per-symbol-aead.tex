@@ -1,0 +1,29 @@
+\begin{frame}{Defense 1: Per-Symbol Authenticated Encryption}
+\centering
+\begin{tikzpicture}[font=\footnotesize,
+  f/.style={draw, minimum height=1.0cm, align=center, inner sep=1pt},
+  hdr/.style={f, fill=white},
+  enc/.style={f, fill=gray!25},
+  tag/.style={f, fill=gray!55}]
+\node[hdr, minimum width=0.8cm, anchor=west] (v) at (0,0) {v$|$t\\1};
+\node[hdr, minimum width=1.4cm, anchor=west] (s) at (v.east) {session ID\\8};
+\node[hdr, minimum width=1.4cm, anchor=west] (p) at (s.east) {packet no.\\8};
+\node[enc, minimum width=1.2cm, anchor=west] (t) at (p.east) {transfer\\4};
+\node[enc, minimum width=1.0cm, anchor=west] (b) at (t.east) {block\\4};
+\node[enc, minimum width=0.9cm, anchor=west] (e) at (b.east) {ESI\\4};
+\node[enc, minimum width=3.4cm, anchor=west] (y) at (e.east) {symbol\\$T = 1352$};
+\node[tag, minimum width=1.0cm, anchor=west] (g) at (y.east) {tag\\16};
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ([yshift=-2pt]v.south west) -- node[below=4pt]{cleartext header = AAD (17\,B)} ([yshift=-2pt]p.south east);
+\draw[decorate, decoration={brace, mirror, amplitude=4pt}] ([yshift=-2pt]t.south west) -- node[below=4pt]{AES-GCM ciphertext} ([yshift=-2pt]y.south east);
+\draw[decorate, decoration={brace, amplitude=4pt}] ([yshift=2pt]t.north west) -- node[above=4pt]{encrypted FEC payload ID} ([yshift=2pt]e.north east);
+\node[anchor=south east, font=\scriptsize] at ([yshift=2pt]g.north east) {1397\,B};
+\end{tikzpicture}
+
+\vspace{2pt}
+\begin{itemize}
+    \item \textbf{One symbol per datagram}, under its own tag $\Rightarrow$ a rejected datagram is exactly \textbf{one erasure}
+    \item \textbf{Authenticate before state}: parsing and the replay check only read; window, statistics and symbol store change only after the AEAD opens the packet
+    \item Nonce $= \mathit{iv} \oplus \mathit{pn}$, from one atomic counter per direction $\Rightarrow$ never reused
+    \item 65,536-packet replay window; SHA-256 of the object checked after decoding
+\end{itemize}
+\end{frame}

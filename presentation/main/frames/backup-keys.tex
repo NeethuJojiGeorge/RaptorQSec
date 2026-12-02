@@ -1,0 +1,18 @@
+\begin{frame}{Backup: Key Schedule and AES-GCM Bounds}
+\footnotesize
+\[
+\begin{aligned}
+M &= \text{TLS-Exporter}(\texttt{"EXPORTER-raptorq-transport/1 data"},\ \mathit{session\ ID},\ 32)\\
+k_{d,e} &= \text{HKDF-Expand}(M,\ \iota_d(\texttt{key}) \,\|\, e),\qquad
+\mathit{iv}_{d,e} = \text{HKDF-Expand}(M,\ \iota_d(\texttt{iv}) \,\|\, e,\ 12)\\
+k^{\pi}_{d} &= \text{HKDF-Expand}(M,\ \iota_d(\texttt{esi permutation}),\ 32)
+\end{aligned}
+\]
+\begin{itemize}\small
+    \item Epoch $e = \lfloor \mathit{pn} / 2^{24} \rfloor$; nonce $= \mathit{iv}_{d,e} \oplus (0^{32} \| \mathit{pn})$; $\iota_d$ names protocol version, AEAD, direction $d \in \{\texttt{s2c}, \texttt{c2s}\}$, purpose
+    \item Epoch keys derived on demand: rekey every 26--39\,s at 431k--640k packets/s, no signaling; a new epoch key is cached only after it authenticates a packet
+    \item Confidentiality: $\le 2^{24}$ packets per key $\Rightarrow$ advantage $\approx 2^{-68}$ (1397-byte packets), $\le 2^{-57}$ at the largest payload
+    \item Integrity: forgery $\approx 2^{-121.5}$ per attempt; $2^{40}$ attempts (two weeks at 10\,Gbit/s) $< 2^{-81}$
+    \item Forward secrecy from TLS 1.3 (EC)DHE; separate keys per direction prevent reflection
+\end{itemize}
+\end{frame}

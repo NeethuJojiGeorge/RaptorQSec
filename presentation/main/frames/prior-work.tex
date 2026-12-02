@@ -1,0 +1,20 @@
+\begin{frame}{Prior Work: Targeted Erasures Break RaptorQ}
+\begin{itemize}
+    \item \textbf{Lopes \& Neves} (INForum'13, IEEE S\&P'14)~\cite{lopes2013inforum,lopes2014sp}
+    \begin{itemize}
+        \item precompute which packets to drop so the linear system becomes rank-deficient
+        \item often \textbf{1--2 drops per block}: $K{=}200$ fails with a single drop (0.5\% loss)
+        \item \textbf{works over IPsec}: count packets, find block boundaries from timing gaps
+        \item suggested fixes, informally: encrypt and randomize the order
+    \end{itemize}
+    \item \textbf{Falcon codes} (CCS'15)~\cite{juels2015falcon}: authenticated LT codes; ad hoc fixes fail if they
+    \begin{itemize}
+        \item \textbf{R1} break ratelessness \quad \textbf{R2} leave the public equations predictable \quad \textbf{R3} leak structure through symbol contents
+        \item but Falcon replaces the code itself (non-standard codec)
+    \end{itemize}
+\end{itemize}
+\vspace{2pt}
+\begin{mybox}
+\textbf{Encryption alone is not enough.} \quad Our goal: a defense layer around an \emph{unmodified} RFC 6330 codec that turns \emph{any} adversary into \emph{random loss}.
+\end{mybox}
+\end{frame}

@@ -1,0 +1,36 @@
+\begin{frame}{E2: Cost of the Protection}
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=1.4cm},
+  ybar, /pgf/bar width=6.5pt, width=0.5\textwidth, height=3.9cm,
+  ymin=0, ylabel={Gbit/s},
+  symbolic x coords={lo,ls,rt}, xtick=data,
+  xticklabels={Loopback, + 10\% loss, 50\,ms RTT},
+  enlarge x limits=0.22,
+  tick label style={font=\scriptsize}, label style={font=\scriptsize}, title style={font=\footnotesize\bfseries, yshift=-4pt},
+  error bars/y dir=both, error bars/y explicit, error bars/error bar style={black, line width=0.4pt},
+  ymajorgrids, grid style={gray!25}]
+\nextgroupplot[title={Windows}, ymax=6.2,
+  legend style={font=\scriptsize, draw=none, legend columns=4, /tikz/every even column/.append style={column sep=6pt}},
+  legend to name=costlegend]
+\addplot[fill=black!80, draw=black] coordinates {(lo,4.66) +- (0,0.14) (ls,3.48) +- (0,0.09) (rt,4.24) +- (0,0.13)};
+\addplot[fill=blue!55, draw=black] coordinates {(lo,4.71) +- (0,0.10) (ls,3.58) +- (0,0.12) (rt,4.62) +- (0,0.37)};
+\addplot[fill=orange!70, draw=black] coordinates {(lo,5.21) +- (0,0.16) (ls,3.83) +- (0,0.16) (rt,4.71) +- (0,0.05)};
+\addplot[fill=white, draw=black] coordinates {(lo,5.43) +- (0,0.28) (ls,3.98) +- (0,0.30) (rt,4.86) +- (0,0.08)};
+\legend{Full (AEAD + permutation), AEAD only, Permutation only, None}
+\nextgroupplot[title={Linux}, ymax=11]
+\addplot[fill=black!80, draw=black] coordinates {(lo,6.92) +- (0,0.40) (ls,4.92) +- (0,0.15) (rt,5.66) +- (0,0.17)};
+\addplot[fill=blue!55, draw=black] coordinates {(lo,7.74) +- (0,0.14) (ls,5.16) +- (0,0.13) (rt,5.86) +- (0,0.24)};
+\addplot[fill=orange!70, draw=black] coordinates {(lo,8.65) +- (0,0.36) (ls,5.47) +- (0,0.11) (rt,6.61) +- (0,0.10)};
+\addplot[fill=white, draw=black] coordinates {(lo,9.64) +- (0,0.05) (ls,5.74) +- (0,0.09) (rt,7.02) +- (0,0.12)};
+\end{groupplot}
+\node[anchor=north] at ($(group c1r1.south)!0.5!(group c2r1.south) + (0,-0.42)$) {\pgfplotslegendfromname{costlegend}};
+\end{tikzpicture}
+
+\vspace{-2pt}
+\begin{itemize}\small
+    \item \textbf{Full protection costs 12.6--14.2\% (Windows) and 14.3--28.2\% (Linux)}; still 3.5--4.7 and 4.9--6.9\,Gbit/s
+    \item \textbf{The AEAD dominates} (9--20\%); the permutation adds 1--11\%, significant in only 3 of 6 cells
+    \item Per-packet model (+285\,ns seal, +40\,ns permutation) predicts Windows within $\approx$2\%
+\end{itemize}
+\end{frame}

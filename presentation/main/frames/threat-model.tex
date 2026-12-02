@@ -1,0 +1,23 @@
+\begin{frame}{Threat Model and Goals}
+\begin{columns}[T]
+\column{0.47\textwidth}
+\textbf{Network adversary} (Dolev--Yao), on both channels
+\begin{itemize}
+    \item observe, drop, delay, reorder, modify, inject, spoof
+    \item knows the protocol, the code, $K$ and $T$; adapts at line rate
+    \item cannot break TLS 1.3, AES, SHA-256
+    \item \textcolor{gray}{out of scope: traffic analysis, drop-everything DoS}
+\end{itemize}
+
+\column{0.5\textwidth}
+\textbf{Goals}
+\begin{itemize}
+    \item[\textbf{G1}] confidentiality of data \emph{and} metadata
+    \item[\textbf{G2}] per-symbol integrity: corruption costs $\le$ loss
+    \item[\textbf{G3}] replay resistance
+    \item[\textbf{G4}] no drop strategy worse than random loss of the same volume
+    \item[\textbf{G5}] no reflection or amplification
+    \item[\textbf{G6}] multi-Gbit/s: 1--2\,\textmu s per packet
+\end{itemize}
+\end{columns}
+\end{frame}

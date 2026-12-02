@@ -1,0 +1,259 @@
+RaptorQSec: Anticipated Questions and Prepared Answers
+
+How to use this file:
+  - "Lead" suggests who answers, by topic: Rayhan (motivation, prior work, threat model),
+    Chengsong (cryptographic design), Neethu (methodology, E1, E2), Tang-Wei (E3,
+    limitations, future work). Anyone may add to an answer.
+  - Keep answers to about 20-30 seconds; offer the backup slide if someone wants detail.
+  - Backup slides are in the appendix of presentation.pdf, after "Thank You! Questions?":
+      B1 Threats, Mechanisms, Residual Risks      B2 Key Schedule and AES-GCM Bounds
+      B3 Cost Decomposition and Per-Packet Model  B4 All Eleven Emulated Paths
+      B5 Design Rationale
+
+
+==============================================================================================
+A. Motivation and related work
+==============================================================================================
+
+Q1. Why not just use TCP or QUIC streams and avoid all of this?                    Lead: Rayhan
+A:  Retransmission-based transports must learn exactly which packets were lost and resend
+    them, which costs round trips on long or lossy paths. A fountain code only needs enough
+    symbols, so the sender keeps sending fresh repair symbols. Our project does not argue
+    for fountain codes as such; it asks how to secure one, because RaptorQ's guarantees
+    assume random loss.
+
+Q2. How practical is the Lopes-Neves attack?                                       Lead: Rayhan
+A:  Very practical once the patterns are computed. They search offline for erasure patterns
+    per block size and then drop packets at line rate by table lookup. Without overhead the
+    attack worked for every block size they tested, often with a single drop; for example,
+    one drop (0.5% loss) breaks a 200-symbol block. Over IPsec they found block boundaries
+    from timing gaps and counted packets.
+
+Q3. What are Falcon codes? A different fountain code than RaptorQ? How do they compare with
+    RaptorQ and with your work?                                                    Lead: Rayhan
+A:  Not a rival code family: Falcon (CCS'15) is a recipe for securing LT-based fountain codes,
+    including Raptor codes, with crypto inside the encoder: a keyed PRG makes the encoding
+    equations secret, and every symbol is encrypted and carries a MAC. Variants: Falcon
+    (rateless), FalconS (blocks plus a global shuffle, not rateless), FalconR (rateless, but
+    generates extra symbols).
+    Pros vs. plain RaptorQ: a formal proof that an attacker is no worse than random erasures;
+    built-in confidentiality; works for stored data too; over 300 MB/s on a 2015 Core i5,
+    1.25-1.6x slower than the insecure code.
+    Cons: non-standard codec, incompatible with RFC 6330; benchmarked on a different Raptor
+    implementation, so RaptorQ's near-zero reception overhead is not shown; the proof covers
+    only non-systematic codes, whereas RaptorQ is systematic (no decoding when nothing is
+    lost); about 1.5% tag overhead with 1 KB symbols.
+    Our work has the same goal but keeps the standard codec and secures the transport around
+    it. It answers Falcon's objections to simple fixes: the permutation is evaluated lazily
+    (still rateless), symbol IDs are never observable, and contents are encrypted. Trade-off:
+    our security relies on the transport hiding the IDs, and we give a proof sketch, not a
+    formal proof. (B5)
+
+Q4. Doesn't RFC 6330 already address security?                                    Lead: Rayhan
+A:  Only corruption. Its security section recommends a SHA-256 of the object, a signature,
+    and packet authentication such as TESLA. It does not address selective dropping, and
+    its failure guarantee explicitly assumes symbol IDs chosen uniformly at random.
+
+==============================================================================================
+B. Design and security
+==============================================================================================
+
+Q5. If the symbol IDs are encrypted, why do you also need the permutation?      Lead: Chengsong
+A:  Because position leaks the ID. If symbols are sent in order, the n-th packet of a block
+    carries ID n whether or not it is encrypted; that is exactly how the IPsec attack works.
+    Random interleaving of blocks blurs positions but does not remove the correlation; the
+    keyed permutation does. Conversely, a permutation without encryption hides nothing,
+    because the IDs would be visible. (B5)
+
+Q6. Why not simply use DTLS or IPsec for the data channel?                      Lead: Chengsong
+A:  They give per-packet AEAD and replay protection, and we reuse the same patterns:
+    packet-number nonces, key epochs, sliding replay windows. But they do not make the
+    symbol schedule unpredictable, and the published attack worked over IPsec. A dedicated
+    channel also lets the sender write header, encrypted IDs and symbol directly into
+    segmentation-offload batches and seal them in place. (B5)
+
+Q7. Why not carry the symbols inside QUIC?                                       Lead: Chengsong
+A:  QUIC streams retransmit lost data, which a fountain code does not need. We use QUIC for
+    what it does well, the authenticated control channel and feedback as QUIC datagrams,
+    and bind the data-channel keys to that same TLS session through the exporter. (B5)
+
+Q8. Isn't a Feistel permutation on such a small domain insecure? K = 256 means 8 bits.
+                                                                                 Lead: Chengsong
+A:  Known attacks on small-domain format-preserving encryption, for example by Bellare,
+    Hoang and Tessaro, need many known input/output pairs. Here neither side is observable:
+    the outputs are encrypted symbol IDs, and the inputs, the per-block indices, are hidden
+    by random interleaving. We also use 12 rounds instead of FF1's 10. And the permutation
+    only protects the schedule: if it were broken, it would re-enable targeted drops, not
+    break confidentiality or integrity. (B5)
+
+Q9. How do you avoid AES-GCM nonce reuse?                                        Lead: Chengsong
+A:  The nonce is the epoch IV XOR the packet number, and packet numbers come from a single
+    atomic counter per session and direction, shared by the sender thread and the
+    BindAck generation. Keys also differ per direction, per session and per epoch of 2^24
+    packets, so a (key, nonce) pair never repeats. (B2)
+
+Q10. How are keys rotated? Is there a rekey handshake?                           Lead: Chengsong
+A:  No handshake. The key epoch is the packet number divided by 2^24, and both sides derive
+    epoch keys on demand from the exported secret, which at our rates means a new key every
+    26 to 39 seconds. A receiver caches a new epoch's key only after it authenticates a
+    packet, so forged packet numbers cannot evict valid keys. (B2)
+
+Q11. What prevents replay attacks?                                               Lead: Chengsong
+A:  A 65,536-packet sliding window, as in IPsec and DTLS. It is checked before decryption but
+    updated only after authentication, so a forged packet with a huge packet number cannot
+    advance it. Packets older than the window are dropped and simply count as loss.
+
+Q12. Can the server be abused for reflection or amplification?                   Lead: Chengsong
+A:  No. Unauthenticated datagrams are never answered. A Bind needs the session keys, gets at
+    most one BindAck per 20 ms, and the BindAck is never larger than the Bind. Data goes
+    only to an address that echoed its challenge over the TLS channel, like QUIC's address
+    validation. So the amplification factor is at most one.
+
+Q13. What about forward secrecy and key compromise?                              Lead: Chengsong
+A:  The master secret comes from the TLS 1.3 exporter of a handshake with ephemeral
+    (EC)DHE, so recorded traffic stays protected if long-term keys leak later; 0-RTT is
+    disabled. Compromise of a live endpoint is out of scope. (B2)
+
+Q14. How strong are the cryptographic bounds?                                    Lead: Chengsong
+A:  Each key protects at most 2^24 packets. For our 1397-byte packets the confidentiality
+    advantage is about 2^-68, and at most 2^-57 even at the largest payload, the same
+    margin TLS 1.3 targets. A forgery succeeds with probability about 2^-121.5 per attempt;
+    even 2^40 attempts, two weeks of full-size packets at 10 Gbit/s, stay below 2^-81. (B2)
+
+Q15. Can the attacker simply drop more packets?                                    Lead: Rayhan
+A:  Yes, and no protocol survives an attacker who drops everything; that is out of scope.
+    What we guarantee is that dropping costs exactly what random loss of the same volume
+    costs: about 1/(1-p) more bandwidth plus round trips. Decoding can be delayed by volume
+    but never denied by choosing packets, since a failed attempt only needs one more fresh
+    repair symbol.
+
+Q16. What about dropping a contiguous burst of packets?                          Lead: Chengsong
+A:  A burst only hits the 8 blocks being interleaved at that moment, each losing roughly an
+    eighth of it. The receiver reports the shortfalls in feedback and the sender tops them
+    up with fresh repair symbols. That costs round trips, not decoding failures.
+    Interleaving over all blocks would spread bursts further but hurt throughput. (B5)
+
+Q17. Could timing reveal source vs. repair symbols, and does that help the attacker?
+                                                                                 Lead: Chengsong
+A:  Our proposition holds even if the attacker learns each packet's block and kind: within a
+    kind, the symbol ID is still uniform over the IDs not yet sent. Knowing source symbols
+    could at most force a full decode instead of cheap assembly, which costs receiver CPU,
+    but that also needs block membership, which interleaving hides; and with a few percent
+    of random loss every block needs decoding anyway.
+
+Q18. What can a passive observer still learn?                                      Lead: Rayhan
+A:  Volume, rate and timing, so roughly the object size, plus the cleartext session ID and
+    sequential packet number. Not the object name, block or symbol IDs, or any data. QUIC-
+    style header protection could hide the packet numbers; that is future work. (B1)
+
+Q19. Why check per symbol at all if you verify the SHA-256 of the object?        Lead: Chengsong
+A:  We do check the SHA-256, as defense in depth. But a hash only detects corruption after
+    the whole object is decoded and cannot say which symbol was bad, so you would refetch
+    everything. A per-symbol tag turns the bad symbol into one erasure, repaired with about
+    one extra symbol. (B5)
+
+Q20. Does this work for multicast or broadcast, where RaptorQ is often used?       Lead: Rayhan
+A:  Not as is. With a shared symmetric key, any receiver could forge packets for the others.
+    Multicast needs source authentication, for example TESLA, as RFC 6330 recommends, or
+    signatures. Our design targets unicast.
+
+Q21. What can a malicious but authenticated client do?                         Lead: Tang-Wei
+A:  It could send misleading feedback to make the server send it more data, but only to its
+    own validated address, so it cannot target third parties, and the server's per-session
+    rate-control state is bounded. A remaining gap is that there is no limit on sessions per
+    client yet, and each session gets a sender thread.
+
+==============================================================================================
+C. Evaluation
+==============================================================================================
+
+Q22. Why didn't you actually run the Lopes-Neves attack against your system?    Lead: Tang-Wei
+A:  Their erasure patterns come from a brute-force search over block sizes that had been
+    running for over six months when they published; reproducing that for K = 256 was beyond
+    our scope. Our drop
+    resistance is an analytical argument. The natural next step is to run their attack
+    against our AEAD-only build, which sends in natural order, and against the full build.
+
+Q23. How realistic is your corruption experiment? Doesn't the UDP checksum catch bit flips?
+                                                                                    Lead: Neethu
+A:  The checksum catches many random errors, but not all; Stone and Partridge's Internet
+    measurements found errors that slip past link-level CRCs and, occasionally, past the
+    TCP/UDP checksum too. And it is no protection against an attacker, who simply recomputes
+    it. Our emulator flips bits after the socket, so it
+    models exactly the corruption that gets past checksums.
+
+Q24. Why is the cost higher on Linux, up to 28%?                                   Lead: Neethu
+A:  Two reasons. The Linux sender is faster, 1.12 microseconds per packet unprotected versus
+    1.99 on Windows, so the fixed 0.3 microseconds of crypto is a larger share. And on Linux
+    the permutation costs about three times its compute time. Our hypothesis is memory
+    locality: in natural order, source symbols are copied sequentially, while the permuted
+    order jumps within each 346 KB block. We have not verified that. (B3)
+
+Q25. How well does the per-packet cost model fit?                                  Lead: Neethu
+A:  On Windows, adding 285 ns for sealing and 40 ns for the permutation predicts all three
+    variants within about 2%; full protection is predicted at 4.67 versus 4.66 Gbit/s
+    measured. On Linux, AEAD-only is within 0.7%, but permutation-only and full protection
+    fall about 7% short, which is the permutation effect from the previous question. (B3)
+
+Q26. Are the differences statistically significant?                                Lead: Neethu
+A:  Full protection versus none is significant in all six cells, with Welch t-statistics of
+    5 to 21, and so is the cost of the AEAD. The permutation's own cost is significant in
+    only three of six. A caveat: warm transfers within a session are not fully independent,
+    so we treat the t-values as indicative, and we interleaved configurations across rounds
+    to cancel machine drift. (B3)
+
+Q27. How large is the bandwidth overhead of the protection?                        Lead: Neethu
+A:  The only pure security overhead on the wire is the 16-byte tag, about 1.1% of a
+    1397-byte datagram; the encrypted 12-byte ID replaces identifiers any transport needs.
+    In the cost experiment, the unprotected variants kept identical packet sizes, so the
+    measured differences are pure CPU cost.
+
+Q28. Everything ran on one host over loopback. How realistic is that?            Lead: Tang-Wei
+A:  The emulator adds delay, jitter, loss, outages and bottleneck queues, but there are no
+    NICs, routers or competing traffic, and server and client share a CPU. The setup is good
+    for comparing variants interleaved on the same machine; absolute numbers on a real WAN
+    would differ.
+
+Q29. Why report only warm transfers?                                               Lead: Neethu
+A:  The first transfer of each session includes the rate controller's startup, which adds
+    variance unrelated to security. In the network-path experiment we do include it: those
+    means contain the first transfer, which is why they are lower.
+
+Q30. What do "beyond K" and "overhead" mean?                                     Lead: Tang-Wei
+A:  Beyond K is symbols received divided by source symbols, minus one: how many extra
+    symbols the receiver got beyond the minimum, i.e., the sender's waste. Overhead is
+    packets sent divided by source symbols, minus one, so it also includes the packets lost
+    on the path. At 10% loss, the minimum overhead is 11.1%; we measured 14.6 to 14.8%. (B4)
+
+Q31. Why 256 symbols per block and 8 interleaved blocks?                         Lead: Tang-Wei
+A:  Performance. Larger blocks made concurrent encoding and decoding push the packet threads'
+    data out of the CPU cache. Interleaving all in-flight blocks made their budgets run out
+    together, so the sender waited for feedback in waves. For security, 8 blocks means a
+    packet is equally likely to belong to any of 8 blocks, and a burst hits at most 8. (B5)
+
+==============================================================================================
+D. Limitations, ethics, future work
+==============================================================================================
+
+Q32. What are the main limitations?                                              Lead: Tang-Wei
+A:  Drop resistance is shown analytically, not by running the attack; we measured on one host
+    with emulated paths and two machines; traffic volume, timing, the session ID and packet
+    numbers remain visible; authentication failures are counted but not limited; and the
+    design is unicast only.
+
+Q33. How would you reduce the performance cost?                                  Lead: Tang-Wei
+A:  The cost is one AES-GCM operation per packet on a single sender thread, so sharding a
+    session over several threads with disjoint packet-number ranges would spread it across
+    cores. AES-NI is already used; for CPUs without it, ChaCha20-Poly1305 would be the
+    natural choice.
+
+Q34. Any ethical considerations?                                                 Lead: Tang-Wei
+A:  This is defensive work. All experiments ran on our own machines over loopback, with no
+    third-party traffic or systems. The switches that turn the protection off exist only in
+    a benchmark build feature that is off by default, and such builds must never carry real
+    traffic.
+
+Q35. What would you do next?                                                     Lead: Tang-Wei
+A:  Run the Lopes-Neves attack against the natural-order and keyed-order variants, make the
+    sender multi-threaded, add header protection for packet numbers and an integrity limit,
+    and extend the design to multicast with TESLA or signatures.

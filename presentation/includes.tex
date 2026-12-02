@@ -1,0 +1,132 @@
+\setbeamertemplate{navigation symbols}{}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+%\usepackage[default]{opensans}
+
+%\def\oo{\usefont{T1}{phv}{m}{sc}\selectfont \'{o}}
+
+\definecolor{lightgray}{RGB}{199,197,197}
+
+\definecolor{richred}{RGB}{186,19,25}
+
+\setbeamertemplate{itemize items}[circle]
+\setbeamercolor{itemize item}{fg=black}
+\setbeamercolor{block title}{use=structure,fg=richred}
+\setbeamercolor{structure}{fg=richred}
+\setbeamercolor{frametitle}{fg=black}
+\setbeamercolor{title}{fg=black}
+\setbeamercolor{item}{fg=black}
+
+\usepackage{tikz}
+\usepackage{textcomp}
+%\pdfpageattr{/Group <</S /Transparency /I true /CS /DeviceRGB>>} 
+
+\usepackage{changepage}
+
+\usepackage{amssymb,amsmath, amsthm, bm}
+\usepackage{pgfplots}
+\usepackage{listings}
+\usepackage{fancyvrb}
+\usepackage{xcolor}
+\usepackage[utf8]{inputenc}
+
+%\usepackage[arrow,curve,matrix]{xy}
+
+\usepackage{booktabs}
+
+\usetikzlibrary{%
+   arrows,%
+   arrows.meta,%
+   calc,%
+   fit,%
+   patterns,%
+   plotmarks,%
+   shapes.geometric,%
+   shapes.misc,%
+   shapes.symbols,%
+   shapes.arrows,%
+   shapes.callouts,%
+   shapes.multipart,%
+   shapes.gates.logic.US,%
+   shapes.gates.logic.IEC,%
+   er,%
+   automata,%
+   backgrounds,%
+   chains,%
+   topaths,%
+   trees,%
+   petri,%
+   mindmap,%
+   matrix,%
+   calendar,%
+   folding,%
+   fadings,%
+   through,%
+   positioning,%
+   scopes,%
+   decorations.fractals,%
+   decorations.shapes,%
+   decorations.text,%
+   decorations.pathmorphing,%
+   decorations.pathreplacing,%
+   decorations.footprints,%
+   decorations.markings,%
+   calligraphy,%
+   shadows%,
+  % intersections
+}
+
+\newcommand{\darkred}{\color{red!70!black}}
+\newcommand{\darkgreen}{\color{green!45!black}}
+\newcommand{\darkblue}{\color{blue!60!black}}
+
+\newcommand{\FF}{\ensuremath{\mathbb{F}}}
+\newcommand{\F}{\ensuremath{\mathbb{F}}}
+\newcommand{\ZZ}{\ensuremath{\mathbb{Z}}}
+\newcommand{\QQ}{\ensuremath{\mathbb{Q}}}
+\newcommand{\RR}{\ensuremath{\mathbb{R}}}
+
+\newtheorem{algorithm}{Algorithm}
+\newtheorem{assumption}{Assumption}
+
+\newenvironment{code}
+{\semiverbatim\color{green!30!black}}
+{\endsemiverbatim}
+
+    \newcommand{\tikzref}[1]{% to define an anchor
+        \tikz[remember picture]{%
+            \coordinate (#1) at (0ex,2ex);%
+        }%
+    }
+
+\newcommand{\pageimage}[1] {
+\begin{frame}[plain]
+        \begin{tikzpicture}[remember picture,overlay]
+            \node[at=(current page.center)] {
+                \includegraphics[width=\paperwidth]{#1}
+            };
+        \end{tikzpicture}
+     \end{frame}
+}
+
+\newcommand{\pagepdf}[2][YYY] {
+\begin{frame}[plain]
+        \begin{tikzpicture}[remember picture,overlay]
+            \node[at=(current page.center)] {
+                \includegraphics[width=\paperwidth,#1]{#2}
+            };
+        \end{tikzpicture}
+     \end{frame}
+}
+
+\newenvironment{changemargin}[2]{%
+\begin{list}{}{%
+\setlength{\topsep}{0pt}%
+\setlength{\leftmargin}{#1}%
+\setlength{\rightmargin}{#2}%
+\setlength{\listparindent}{\parindent}%
+\setlength{\itemindent}{\parindent}%
+\setlength{\parsep}{\parskip}%
+}%
+\item[]}{\end{list}}

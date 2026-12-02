@@ -1,0 +1,27 @@
+\begin{frame}{Evaluation Methodology}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{Setup}
+\begin{itemize}
+    \item Rust implementation; server and client in one process over loopback
+    \item 256\,MiB pseudo-random objects (776 blocks), verified block by block
+    \item Client-side emulator: delay, jitter, loss, outages, bottleneck, \textbf{bit-flip corruption} (past any checksum)
+    \item Windows i7-11850H and Linux i7-10700K (8 cores / 16 threads each)
+\end{itemize}
+
+\column{0.48\textwidth}
+\textbf{Ablation}: 4 variants from a benchmark-only build, all with the same packet size
+\begin{itemize}
+    \item \textbf{full}, AEAD only, permutation only, none
+\end{itemize}
+\medskip
+\textbf{Experiments}
+\begin{itemize}
+    \item \textbf{E1} integrity under 2\% corruption
+    \item \textbf{E2} cost of each mechanism
+    \item \textbf{E3} 11 emulated network paths
+\end{itemize}
+\medskip
+{\footnotesize Interleaved rounds; warm transfers ($n = 9$--$10$ per cell)}
+\end{columns}
+\end{frame}
