@@ -34,8 +34,8 @@ Q3. What are Falcon codes? A different fountain code than RaptorQ? How do they c
 A:  Not a rival code family: Falcon (CCS'15) is a recipe for securing LT-based fountain codes,
     including Raptor codes, with crypto inside the encoder: a keyed PRG makes the encoding
     equations secret, and every symbol is encrypted and carries a MAC. Variants: Falcon
-    (rateless), FalconS (blocks plus a global shuffle, not rateless), FalconR (rateless, but
-    generates extra symbols).
+    (rateless), FalconS (blocks plus one global random permutation, not rateless), FalconR
+    (rateless, but generates extra symbols).
     Pros vs. plain RaptorQ: a formal proof that an attacker is no worse than random erasures;
     built-in confidentiality; works for stored data too; over 300 MB/s on a 2015 Core i5,
     1.25-1.6x slower than the insecure code.
@@ -44,10 +44,13 @@ A:  Not a rival code family: Falcon (CCS'15) is a recipe for securing LT-based f
     only non-systematic codes, whereas RaptorQ is systematic (no decoding when nothing is
     lost); about 1.5% tag overhead with 1 KB symbols.
     Our work has the same goal but keeps the standard codec and secures the transport around
-    it. It answers Falcon's objections to simple fixes: the permutation is evaluated lazily
-    (still rateless), symbol IDs are never observable, and contents are encrypted. Trade-off:
-    our security relies on the transport hiding the IDs, and we give a proof sketch, not a
-    formal proof. (B5)
+    it. Isn't that the "encrypt and permute" mitigation Falcon criticized? Partly, yes: Falcon
+    called the informal Lopes-Neves suggestions insufficient in general (R1 ratelessness, R2
+    public equations, R3 contents) and only attacked unencrypted symbols. We specify them to
+    close those gaps: the permutation is evaluated lazily (still rateless); the equations stay
+    public, but which one a packet carries is hidden (encrypted IDs and contents, keyed
+    order), so they are as unpredictable to the attacker as Falcon's keyed ones. Caveat: our
+    argument is a proof sketch, not the formal proof Falcon asks for. (B5)
 
 Q4. Doesn't RFC 6330 already address security?                                    Lead: Rayhan
 A:  Only corruption. Its security section recommends a SHA-256 of the object, a signature,

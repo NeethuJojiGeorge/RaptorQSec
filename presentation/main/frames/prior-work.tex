@@ -7,14 +7,14 @@
         \item \textbf{works over IPsec}: count packets, find block boundaries from timing gaps
         \item suggested fixes, informally: encrypt and randomize the order
     \end{itemize}
-    \item \textbf{Falcon codes} (CCS'15)~\cite{juels2015falcon}: authenticated LT codes; ad hoc fixes fail if they
+    \item \textbf{Falcon codes} (CCS'15)~\cite{juels2015falcon}: such informal mitigations, without a security analysis, are insufficient in general:
     \begin{itemize}
-        \item \textbf{R1} break ratelessness \quad \textbf{R2} leave the public equations predictable \quad \textbf{R3} leak structure through symbol contents
-        \item but Falcon replaces the code itself (non-standard codec)
+        \item \textbf{R1} a random order can break ratelessness \quad \textbf{R2} the public equations stay predictable \quad \textbf{R3} unencrypted contents reveal the structure
+        \item Falcon itself builds a keyed PRG, encryption and MACs into the LT code (non-standard codec)
     \end{itemize}
 \end{itemize}
 \vspace{2pt}
 \begin{mybox}
-\textbf{Encryption alone is not enough.} \quad Our goal: a defense layer around an \emph{unmodified} RFC 6330 codec that turns \emph{any} adversary into \emph{random loss}.
+\textbf{Encryption alone is not enough.} \quad Our goal: a defense layer around an \emph{unmodified} RFC 6330 codec that closes R1--R3 and turns \emph{any} adversary into \emph{random loss}.
 \end{mybox}
 \end{frame}
